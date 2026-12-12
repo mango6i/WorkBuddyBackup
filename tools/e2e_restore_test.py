@@ -78,6 +78,96 @@ class BackupRestoreTests(unittest.TestCase):
     def backup_selected(self):
         self.source.backup(self.zip, selected_ids=["keep"], selected_ws=["one"])
 
+    def damaged_legacy_archive(self, replacement):
+        """Model a pre-existing bad backup without requiring today's writer to create one."""
+        self.backup_selected()
+        old = self.zip.with_name("legacy.zip")
+        with zipfile.ZipFile(self.zip) as source, zipfile.ZipFile(old, "w") as dest:
+            for member in source.namelist():
+                if member == ".workbuddy/sessions/keep.json":
+                    if replacement is not None:
+                        dest.writestr(member, replacement)
+                else:
+                    dest.writestr(member, source.read(member))
+        return old
+
+    def test_missing_empty_or_invalid_selected_body_cannot_replace_previous_backup(self):
+        self.backup_selected()
+        previous = self.zip.read_bytes()
+        body = self.directory / "source/sessions/keep.json"
+        for data in (None, b"", b"{", b"\xff"):
+            with self.subTest(data=data):
+                if data is None:
+                    body.unlink()
+                else:
+                    body.write_bytes(data)
+                with self.assertRaisesRegex(ValueError, "JSON"):
+                    self.backup_selected()
+                self.assertEqual(self.zip.read_bytes(), previous)
+                self.assertEqual(list(self.zip.parent.iterdir()), [self.zip])
+
+    def test_selected_body_checked_as_archived_not_only_before_file_read(self):
+        original_write = zipfile.ZipFile.write
+
+        def change_while_writing(archive, filename, arc):
+            if arc == ".workbuddy/sessions/keep.json":
+                Path(filename).write_bytes(b"{")
+            return original_write(archive, filename, arc)
+
+        with patch.object(zipfile.ZipFile, "write", change_while_writing):
+            with self.assertRaisesRegex(ValueError, "JSON"):
+                self.backup_selected()
+        self.assertFalse(self.zip.exists())
+
+    def test_selected_ids_must_match_exact_entries_in_snapshot(self):
+        sql(self.db, "UPDATE sessions SET id='Keep' WHERE id='keep'")
+        with self.assertRaisesRegex(ValueError, "索引"):
+            self.backup_selected()
+        self.assertFalse(self.zip.exists())
+
+    def test_selected_body_accepts_bom_and_ignores_unselected_bad_body(self):
+        body = self.directory / "source/sessions/keep.json"
+        body.write_bytes(b'\xef\xbb\xbf{"message":"ok"}')
+        (body.parent / "omit.json").write_bytes(b'{')
+        self.source.backup(self.zip, selected_ids=["keep"])
+        with zipfile.ZipFile(self.zip) as archive:
+            self.assertEqual(archive.read(".workbuddy/sessions/keep.json"), body.read_bytes())
+            self.assertFalse(any(name.startswith("workspaces/") for name in archive.namelist()))
+
+    def test_unrelated_project_or_missing_directory_not_restored(self):
+        self.source.backup(self.zip)
+        create_db(self.target_db, [("local", "old", "keep", "local")])
+        before = self.target_db.read_bytes()
+        for name in ("two", "absent"):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, "工作空间"):
+                    self.target.restore(self.zip, selected_ids=["keep"], selected_ws=[name])
+                self.assert_preflight_kept_target(before)
+                self.assertFalse((self.directory / "target-ws" / name).exists())
+
+    def test_explicit_session_selection_does_not_expand_to_manifest_projects(self):
+        self.backup_selected()
+        create_db(self.target_db, [("local", "old", "keep", "local")])
+        before = self.target_db.read_bytes()
+        with self.assertRaisesRegex(ValueError, "清单"):
+            self.target.restore(self.zip, selected_ids=["omit"])
+        self.assert_preflight_kept_target(before)
+        self.assertTrue(self.target.restore(self.zip, selected_ids=["keep"]))
+        self.assertTrue((self.directory / "target/sessions/keep.json").exists())
+        self.assertFalse((self.directory / "target-ws/one").exists())
+
+    def test_stale_session_project_mapping_is_rechecked_before_archive_publication(self):
+        sql(self.db, "UPDATE sessions SET cwd=? WHERE id='keep'", (str(self.directory / "other/one"),))
+        with self.assertRaisesRegex(ValueError, "工作空间"):
+            self.backup_selected()
+        self.assertFalse(self.zip.exists())
+
+    def test_selected_empty_workspace_is_not_reported_as_backed_up(self):
+        (self.directory / "source-ws/one/file.txt").unlink()
+        with self.assertRaisesRegex(ValueError, "工作空间"):
+            self.backup_selected()
+        self.assertFalse(self.zip.exists())
+
     def test_live_committed_wal_is_in_consistent_snapshot(self):
         with closing(sqlite3.connect(self.db)) as writer:
             writer.execute("PRAGMA journal_mode=WAL")
@@ -132,7 +222,7 @@ class BackupRestoreTests(unittest.TestCase):
         (folder / "retained.zip").write_bytes(b"prior backup")
         source_rollback = self.directory / "source" / "workbuddy.db.bak.0001"
         source_rollback.write_bytes(b"prior DB rollback")
-        engine.backup(self.zip, selected_ids=["keep"])
+        engine.backup(self.zip, selected_ids=["keep"], selected_ws=["one"])
         with zipfile.ZipFile(self.zip) as archive:
             self.assertFalse(any("retained.zip" in name or ".bak." in name for name in archive.namelist()))
 
@@ -223,21 +313,19 @@ class BackupRestoreTests(unittest.TestCase):
         self.assert_preflight_kept_target(before)
 
     def test_missing_selected_body_does_not_write(self):
-        (self.directory / "source/sessions/keep.json").unlink()
-        self.backup_selected()
+        damaged = self.damaged_legacy_archive(None)
         create_db(self.target_db, [("local", "old", "keep", "local")])
         before = self.target_db.read_bytes()
         with self.assertRaisesRegex(ValueError, "缺少本工具支持的独立 JSON 正文"):
-            self.target.restore(self.zip)
+            self.target.restore(damaged)
         self.assert_preflight_kept_target(before)
 
     def test_malformed_selected_body_does_not_write(self):
-        (self.directory / "source/sessions/keep.json").write_text("{invalid syntactic JSON", encoding="utf-8")
-        self.backup_selected()
+        damaged = self.damaged_legacy_archive(b"{invalid syntactic JSON")
         create_db(self.target_db, [("local", "old", "keep", "local")])
         before = self.target_db.read_bytes()
         with self.assertRaisesRegex(ValueError, "无法读取的独立 JSON 正文"):
-            self.target.restore(self.zip)
+            self.target.restore(damaged)
         self.assert_preflight_kept_target(before)
 
     def test_same_id_row_conflict_does_not_write(self):
@@ -388,6 +476,111 @@ class WorkerWindowTests(unittest.TestCase):
             self.qt.processEvents()
             time.sleep(0.005)
         self.assertTrue(condition(), "Qt worker event did not arrive")
+
+    def test_outside_or_neighbor_same_named_folder_is_not_selected(self):
+        window = self.window
+        ws = Path(window.engine.ws_root)
+        wb = Path(window.engine.wb_dir)
+        (ws / "same").mkdir(parents=True)
+        (ws / "same/fixture.txt").write_bytes(b"unrelated")
+        (wb / "sessions").mkdir(parents=True)
+        (wb / "sessions/keep.json").write_bytes(b'{"message":"selected"}')
+        other = str(ws.parent / "elsewhere/same")
+        create_db(wb / "workbuddy.db", [("keep", "old", "selected", other)])
+        for cwd in (other, str(ws.parent / "WorkBuddy/same"), str(ws.parent / "ws-other/same"),
+                    str(ws / ".." / "elsewhere/same"), "same"):
+            with self.subTest(cwd=cwd):
+                window._fill_tree(window.tree_backup, [dict(id="keep", cwd=cwd, title="test")])
+                self.assertEqual(window._ws_names_for(window.tree_backup), [])
+        window.load_local_sessions()
+        archive = ws.parent / "backup.zip"
+        window.engine.backup(archive, selected_ids=window._checked_ids(window.tree_backup),
+                             selected_ws=window._ws_names_for(window.tree_backup))
+        with zipfile.ZipFile(archive) as zf:
+            self.assertNotIn("workspaces/same/fixture.txt", zf.namelist())
+
+    def test_restore_does_not_map_external_cwd_to_unrelated_archive_project(self):
+        window = self.window
+        ws = Path(window.engine.ws_root)
+        wb = Path(window.engine.wb_dir)
+        src_wb, src_ws = ws.parent / "source", ws.parent / "projects"
+        (src_ws / "same").mkdir(parents=True)
+        (src_ws / "same/fixture.txt").write_bytes(b"unrelated")
+        (src_wb / "sessions").mkdir(parents=True)
+        (src_wb / "sessions/keep.json").write_bytes(b'{"message":"selected"}')
+        create_db(src_wb / "workbuddy.db", [
+            ("keep", "old", "selected", str(ws.parent / "elsewhere/same"))])
+        source = app.BackupEngine(dict(workbuddy_dir=str(src_wb), workspaces_root=str(src_ws),
+                                       save_root=str(ws.parent / "out")))
+        archive = ws.parent / "full.zip"
+        source.backup(archive)
+        wb.mkdir()
+        create_db(wb / "workbuddy.db", [("local", "old", "preserved", "local")])
+        (ws / "same").mkdir(parents=True)
+        local = ws / "same/fixture.txt"
+        local.write_bytes(b"newer local data")
+        window.load_backup_zip(str(archive))
+        window.engine.restore(archive, selected_ids=window._checked_ids(window.tree_restore),
+                              selected_ws=window._ws_names_for(window.tree_restore))
+        self.assertEqual(local.read_bytes(), b"newer local data")
+        self.assertEqual(window._ws_names_for(window.tree_restore), [])
+
+    def test_nested_project_survives_move_to_different_root_without_source_access(self):
+        window = self.window
+        ws = Path(window.engine.ws_root)
+        wb = Path(window.engine.wb_dir)
+        (ws / "project/nested").mkdir(parents=True)
+        (ws / "project/nested/file.txt").write_bytes(b"selected")
+        (wb / "sessions").mkdir(parents=True)
+        (wb / "sessions/keep.json").write_bytes(b'{"message":"selected"}')
+        create_db(wb / "workbuddy.db", [
+            ("keep", "old", "selected", str(ws / "project/nested"))])
+        window.load_local_sessions()
+        self.assertEqual(window._ws_names_for(window.tree_backup), ["project"])
+        archive = ws.parent / "backup.zip"
+        window.engine.backup(archive, selected_ids=window._checked_ids(window.tree_backup),
+                             selected_ws=window._ws_names_for(window.tree_backup))
+        ws.rename(ws.parent / "no-longer-mounted")
+        dest_wb = ws.parent / "dest-wb"
+        dest_ws = ws.parent / "different-root"
+        dest_wb.mkdir()
+        create_db(dest_wb / "workbuddy.db", [])
+        window.engine = app.BackupEngine(dict(workbuddy_dir=str(dest_wb), workspaces_root=str(dest_ws),
+                                              save_root=str(ws.parent / "out")))
+        window.load_backup_zip(str(archive))
+        self.assertEqual(window._ws_names_for(window.tree_restore), ["project"])
+        window.engine.restore(archive, selected_ids=window._checked_ids(window.tree_restore),
+                              selected_ws=window._ws_names_for(window.tree_restore))
+        self.assertEqual((dest_ws / "project/nested/file.txt").read_bytes(), b"selected")
+        self.assertEqual(sql(dest_wb / "workbuddy.db", "SELECT cwd FROM sessions"),
+                         [(str(dest_ws / "project/nested"),)])
+
+    def test_historical_root_is_lexical_and_requires_archive_project(self):
+        window = self.window
+        root = Path(window.engine.ws_root).parent
+        db = root / "catalog.db"
+        source_root = r"Q:\OldUser\CustomProjects"
+        rows = [
+            ("in", "old", "nested", r"q:\OldUser\CustomProjects\one\subfolder"),
+            ("outside", "old", "outside", r"Q:\OldUser\Elsewhere\two"),
+            ("near", "old", "near", r"Q:\OldUser\CustomProjects-other\two"),
+            ("absent", "old", "missing", source_root + r"\absent"),
+            ("excluded", "old", "excluded", source_root + r"\two"),
+        ]
+        create_db(db, rows)
+        for recorded, expected in ((source_root, ["one"]), ("", []), ("relative", [])):
+            with self.subTest(root=recorded):
+                archive = root / "archive.zip"
+                with zipfile.ZipFile(archive, "w") as zf:
+                    zf.writestr("backup_manifest.json", json.dumps({
+                        "source_workspaces_root": recorded, "selection_version": 2,
+                        "selected_workspaces": ["one", "absent"]}))
+                    zf.write(db, ".workbuddy/workbuddy.db")
+                    zf.writestr("workspaces/one/file.txt", "one")
+                    zf.writestr("workspaces/two/file.txt", "two")
+                with patch.object(app, "scan_local_workspaces", side_effect=AssertionError("disk lookup")):
+                    window.load_backup_zip(str(archive))
+                    self.assertEqual(window._ws_names_for(window.tree_restore), expected)
 
     def test_exit_paths_block_while_worker_is_active(self):
         self.window.worker = object()
