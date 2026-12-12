@@ -1722,6 +1722,11 @@ class ConfirmDialog(GradientDialog):
             LOG.error(f"ConfirmDialog paintEvent error: {str(e)}")
 
     def on_exit(self):
+        parent = self.parent()
+        if parent and hasattr(parent, 'exit_application'):
+            if parent.exit_application():
+                self.accept()
+            return
         self.accept()
         QApplication.quit()
 
@@ -3405,11 +3410,13 @@ class TransparentMacWindow(QMainWindow):
         self.zip_combo.setCurrentIndex(idx)
         self.load_backup_zip(zip_path)
 
-    def _cur_progress(self):
-        return self.progress_restore if getattr(self, '_current_page', 0) == 1 else self.progress_backup
+    def _cur_progress(self, mode=None):
+        restore = mode == "restore" if mode is not None else self._current_page == 1
+        return self.progress_restore if restore else self.progress_backup
 
-    def _cur_log(self):
-        return self.log_box_restore if getattr(self, '_current_page', 0) == 1 else self.log_box_backup
+    def _cur_log(self, mode=None):
+        restore = mode == "restore" if mode is not None else self._current_page == 1
+        return self.log_box_restore if restore else self.log_box_backup
 
     def _detect_edge(self, pos):
         m = self.RESIZE_MARGIN
@@ -3501,6 +3508,10 @@ class TransparentMacWindow(QMainWindow):
         self.setGeometry(geom)
 
     def closeEvent(self, event):
+        if self.worker is not None:
+            event.ignore()
+            self.flash_status("备份或恢复正在进行，请等待完成后再关闭窗口。")
+            return
         save_window_size(self.width(), self.height())
         super().closeEvent(event)
 
@@ -3514,7 +3525,7 @@ class TransparentMacWindow(QMainWindow):
             dialog.exec()
         except Exception as e:
             LOG.error(f"显示确认对话框错误: {e}")
-            QApplication.quit()
+            self.flash_status("无法打开退出确认，窗口保持打开。")
 
     def hide_to_tray(self):
         if self.tray_icon:
@@ -3534,10 +3545,14 @@ class TransparentMacWindow(QMainWindow):
         self.activateWindow()
 
     def exit_application(self):
+        if self.worker is not None:
+            AppDialog.show_warning(self, "任务进行中", "备份或恢复正在进行，请等待完成后再退出。")
+            return False
         save_window_size(self.width(), self.height())
         if self.tray_icon:
             self.tray_icon.hide()
         QApplication.quit()
+        return True
 
     def show_settings(self):
         """打开设置：异常必须显式告知用户（不能静默失败）。"""
@@ -3567,41 +3582,56 @@ class TransparentMacWindow(QMainWindow):
         if self._current_page == 1:
             self.refresh_zip_list()
 
-    def log(self, msg):
-        box = self._cur_log()
+    def log(self, msg, mode=None):
+        box = self._cur_log(mode)
         box.append(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
         box.verticalScrollBar().setValue(box.verticalScrollBar().maximum())
 
+    def on_worker_log(self, msg):
+        if self.worker is not None:
+            self.log(msg, self.worker.mode)
+
     def on_progress(self, current, total):
-        p = self._cur_progress()
-        if total > 0:
-            p.setValue(min(100, int(current * 100 / total)))
-        else:
-            p.setValue(0)
+        if self.worker is None:
+            return
+        bar = self._cur_progress(self.worker.mode)
+        bar.setValue(min(100, int(current * 100 / total)) if total > 0 else 0)
 
     def on_worker_done(self, ok, msg):
-        p = self._cur_progress()
-        p.setValue(100 if ok else 0)
+        if self.worker is None:
+            return
+        mode = self.worker.mode
+        self._cur_progress(mode).setValue(100 if ok else 0)
         if ok:
-            self.log(f"[完成] {msg}")
+            self.log(f"[完成] {msg}", mode)
             AppDialog.show_success(self, "完成", msg)
             # 任务结束后强制重绘，避免半透明弹窗关闭后主窗口留下残影
             self.repaint()
             QApplication.processEvents()
-            if self._current_page == 0:
-                self.load_local_sessions()      # 备份完成后刷新本机列表
-            else:
-                self.refresh_zip_list()         # 恢复完成后刷新备份包列表
-                self.load_local_sessions()      # 恢复的对话同步进备份页列表
+            if mode == "restore":
+                self.refresh_zip_list()     # 仅恢复流程需要刷新备份包列表
                 self.flash_status("恢复完成，请重启 WorkBuddy 并登录同一账号")
+            self.load_local_sessions()
         else:
-            self.log(f"[失败] {msg}")
+            self.log(f"[失败] {msg}", mode)
             AppDialog.show_error(self, "失败", msg)
             self.repaint()
-        self.worker = None
+
+    def _worker_finished(self):
+        # done_signal 可能先发出；直到原生 QThread 确实退出才释放引用。
+        if self.sender() is self.worker:
+            self.worker = None
+
+    def _start_worker(self, worker):
+        self.worker = worker
+        worker.log_signal.connect(self.on_worker_log)
+        worker.progress_signal.connect(self.on_progress)
+        worker.done_signal.connect(self.on_worker_done)
+        worker.finished.connect(self._worker_finished)
+        worker.start()
 
     def on_backup(self):
-        if self.worker and self.worker.isRunning():
+        if self.worker is not None:
             AppDialog.show_warning(self, "进行中", "请等待当前任务完成")
             return
         if not os.path.isdir(self.engine.wb_dir) and not os.path.isdir(self.engine.ws_root):
@@ -3637,14 +3667,10 @@ class TransparentMacWindow(QMainWindow):
         self.progress_backup.setValue(0)
         self.log_box_backup.clear()
         self.log("准备备份...")
-        self.worker = BackupWorker("backup", self.engine, out_path, ids, ws)
-        self.worker.log_signal.connect(self.log)
-        self.worker.progress_signal.connect(self.on_progress)
-        self.worker.done_signal.connect(self.on_worker_done)
-        self.worker.start()
+        self._start_worker(BackupWorker("backup", self.engine, out_path, ids, ws))
 
     def on_restore(self):
-        if self.worker and self.worker.isRunning():
+        if self.worker is not None:
             AppDialog.show_warning(self, "进行中", "请等待当前任务完成")
             return
         if is_workbuddy_running():
@@ -3673,11 +3699,7 @@ class TransparentMacWindow(QMainWindow):
         self.progress_restore.setValue(0)
         self.log_box_restore.clear()
         self.log("准备恢复...")
-        self.worker = BackupWorker("restore", self.engine, zip_path, ids, ws)
-        self.worker.log_signal.connect(self.log)
-        self.worker.progress_signal.connect(self.on_progress)
-        self.worker.done_signal.connect(self.on_worker_done)
-        self.worker.start()
+        self._start_worker(BackupWorker("restore", self.engine, zip_path, ids, ws))
 
 
 def save_window_size(width, height):

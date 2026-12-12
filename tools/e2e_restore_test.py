@@ -3,12 +3,17 @@
 from contextlib import closing
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 import zipfile
+
+from PyQt6.QtGui import QCloseEvent
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -218,6 +223,96 @@ class BackupRestoreTests(unittest.TestCase):
             self.assertEqual(app.TransparentMacWindow._move_to_recycle_bin(self.zip),
                              (False, "synthetic unsupported trash"))
         self.assertTrue(self.zip.is_file())
+
+
+class WorkerWindowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        cls.qt = app.QApplication.instance() or app.QApplication([])
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="wbb_ui_synthetic_")
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        cfg = dict(app.DEFAULT_BACKUP_CONFIG, save_root=str(root),
+                   workbuddy_dir=str(root / "wb"), workspaces_root=str(root / "ws"))
+        with patch.object(app, "load_backup_config", return_value=cfg), \
+             patch.object(app, "detect_workbuddy_paths", return_value=("", "", "")), \
+             patch.object(app, "save_backup_config"), patch.object(app.QTimer, "singleShot"), \
+             patch.object(app.TransparentMacWindow, "setup_tray"):
+            self.window = app.TransparentMacWindow()
+            self.window.tray_icon = None
+        self.addCleanup(self.window.deleteLater)
+
+    def wait_until(self, condition):
+        deadline = time.monotonic() + 2
+        while not condition() and time.monotonic() < deadline:
+            self.qt.processEvents()
+            time.sleep(0.005)
+        self.assertTrue(condition(), "Qt worker event did not arrive")
+
+    def test_exit_paths_block_while_worker_is_active(self):
+        self.window.worker = object()
+        dialog = app.ConfirmDialog(self.window)
+        with patch.object(app.QApplication, "quit") as quit_app, \
+             patch.object(app.AppDialog, "show_warning") as warning, \
+             patch.object(app, "save_window_size") as save, \
+             patch.object(app, "ConfirmDialog", side_effect=RuntimeError("synthetic dialog error")), \
+             patch.object(app.LOG, "handlers", []):
+            self.assertFalse(self.window.exit_application())  # tray menu uses this method
+            dialog.on_exit()  # title-bar confirmation delegates to the same guard
+            self.assertEqual(warning.call_count, 2)
+            self.assertEqual(dialog.result(), app.QDialog.DialogCode.Rejected)
+            self.window.show_confirm_dialog()  # dialog error must not force exit
+            close = QCloseEvent()
+            self.window.closeEvent(close)
+            self.assertFalse(close.isAccepted())
+            quit_app.assert_not_called()
+            save.assert_not_called()
+            self.window.worker = None
+            self.assertTrue(self.window.exit_application())
+            quit_app.assert_called_once()
+            save.assert_called_once()
+
+    def test_worker_routes_to_operation_tab_until_thread_has_finished(self):
+        finish = threading.Event()
+        native_exit = threading.Event()
+
+        class SyntheticWorker(app.BackupWorker):
+            def run(inner):
+                inner.log_signal.emit("synthetic backup")
+                inner.progress_signal.emit(2, 4)
+                if finish.wait(3):
+                    inner.done_signal.emit(True, "backup.zip")
+                    native_exit.wait(3)
+
+        worker = SyntheticWorker("backup", self.window.engine)
+        try:
+            with patch.object(app.AppDialog, "show_success") as result, \
+                 patch.object(self.window, "refresh_zip_list") as refresh, \
+                 patch.object(self.window, "load_local_sessions") as scan:
+                self.window._start_worker(worker)
+                self.window.switch_page(1)
+                refresh.reset_mock()
+                self.wait_until(lambda: self.window.progress_backup.value() == 50)
+                self.assertIn("synthetic backup", self.window.log_box_backup.toPlainText())
+                self.assertNotIn("synthetic backup", self.window.log_box_restore.toPlainText())
+                self.assertNotEqual(self.window.progress_restore.value(), 50)
+                finish.set()
+                self.wait_until(lambda: result.called)
+                self.assertIs(self.window.worker, worker)
+                self.assertEqual(self.window.progress_backup.value(), 100)
+                self.assertIn("backup.zip", self.window.log_box_backup.toPlainText())
+                refresh.assert_not_called()
+                scan.assert_called_once()
+                native_exit.set()
+                self.wait_until(lambda: self.window.worker is None)
+        finally:
+            finish.set()
+            native_exit.set()
+            worker.wait(3000)
+
 
 
 if __name__ == "__main__":
