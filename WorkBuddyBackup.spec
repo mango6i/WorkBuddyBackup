@@ -1,13 +1,15 @@
 # -*- mode: python ; coding: utf-8 -*-
-from PyInstaller.utils.hooks import collect_all
+from pathlib import Path
 
-datas = [('WorkBuddyBackup.ico', '.'), ('WorkBuddyBackup_icon.png', '.')]
+root = Path(SPECPATH).resolve()
+
+datas = [(str(root / name), '.') for name in ('WorkBuddyBackup.ico', 'WorkBuddyBackup_icon.png')]
 binaries = []
 hiddenimports = []
 
 
 a = Analysis(
-    ['WorkBuddy一键备份.py'],
+    [str(root / 'src' / 'WorkBuddy一键备份.py')],
     pathex=[],
     binaries=binaries,
     datas=datas,
@@ -22,7 +24,7 @@ a = Analysis(
 pyz = PYZ(a.pure)
 
 splash = Splash(
-    'splash.png',
+    str(root / 'splash.png'),
     binaries=a.binaries,
     datas=a.datas,
     always_on_top=False,
@@ -49,6 +51,6 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon='WorkBuddyBackup.ico',
+    icon=str(root / 'WorkBuddyBackup.ico'),
     splash=splash,
 )

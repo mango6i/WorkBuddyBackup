@@ -9,9 +9,9 @@ from PyQt6.QtGui import (QBrush, QColor, QFont, QLinearGradient, QPainter,
 from PyQt6.QtWidgets import QApplication
 from PIL import Image
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 W, H = 440, 240
-OUT = os.path.join(HERE, "splash.png")
+OUT = os.path.join(ROOT, "splash.png")
 
 
 def draw(size: int) -> QPixmap:

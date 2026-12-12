@@ -11,14 +11,19 @@ import sqlite3
 import tempfile
 import subprocess
 import logging
+import time
+from contextlib import closing
+from pathlib import Path
 import urllib.request
 import urllib.error
 from datetime import datetime
-from ctypes import windll
 
 try:
     import PyQt6
 except ImportError as _e:
+    if sys.platform != "win32":
+        raise
+    from ctypes import windll
     windll.user32.MessageBoxW(
         0,
         f"缺少 PyQt6 依赖，请运行以下命令安装：\n\n"
@@ -619,7 +624,7 @@ def paint_burst(painter, x, y, w, h, mode, colors, params):
 # ══════════════════════════════════════════════════════
 class BackupEngine:
     WB_EXCLUDE_FILES = {
-        'workbuddy.db-shm', 'workbuddy.db-wal', 'usage-log.json',
+        'workbuddy.db-shm', 'workbuddy.db-wal', 'workbuddy.db-journal', 'usage-log.json',
         'desktop_conversation_migrated', 'session_fragment_repair_done',
         'session_fragment_repair_done520', 'epoch-marker.json',
         'clean_residual.py',
@@ -663,49 +668,88 @@ class BackupEngine:
                 return True
         return False
 
-    def collect_items(self, progress=None, selected_ws=None):
+    @staticmethod
+    def _contains_path(root, item):
+        try:
+            root = os.path.normcase(os.path.realpath(root))
+            item = os.path.normcase(os.path.realpath(item))
+            return os.path.commonpath([root, item]) == root
+        except ValueError:  # 不同 Windows 盘符
+            return False
+
+    @staticmethod
+    def _walk_error(error):
+        raise error
+
+    @staticmethod
+    def _is_link(path):
+        isjunction = getattr(os.path, 'isjunction', None)
+        if isjunction is not None and isjunction(path):
+            return True
+        if os.path.islink(path):
+            return True
+        if os.name == 'nt':
+            import stat
+            return bool(os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        return False
+
+    def collect_items(self, progress=None, selected_ws=None, selected_ids=None, out_path=None):
         items = []
-        total_estimate = 0
-        # .workbuddy
-        for root, dirs, files in os.walk(self.wb_dir):
-            rel = os.path.relpath(root, self.wb_dir)
-            if self._path_excluded_in_wb(rel):
-                dirs[:] = []
-                continue
-            dirs[:] = [d for d in dirs if not self._path_excluded_in_wb(os.path.join(rel, d))]
-            for f in files:
-                if f in self.WB_EXCLUDE_FILES:
-                    continue
-                src = os.path.join(root, f)
-                if rel == '.':
-                    arc = os.path.join('.workbuddy', f)
-                else:
-                    arc = os.path.join('.workbuddy', rel, f)
-                items.append(('wb', src, arc.replace('\\', '/')))
-                if progress and len(items) % 500 == 0:
-                    progress.emit("count", len(items), 0)
-        # workspaces
+        selected_ws = None if selected_ws is None else set(selected_ws)
+        selected_ids = None if selected_ids is None else {str(sid) for sid in selected_ids}
+        selected_bodies = None if selected_ids is None else {f"{sid}.json" for sid in selected_ids}
+        backup_folder = os.path.normcase(os.path.realpath(self.get_default_backup_folder()))
+        excludes_backup = {root: self._contains_path(root, backup_folder)
+                           for root in (self.wb_dir, self.ws_root)}
+        output = os.path.normcase(os.path.realpath(out_path)) if out_path is not None else None
+        # 已有备份不应因保存目录放在 WorkBuddy 下而被再次打包。
+        def allowed(path, root):
+            if self._is_link(path):
+                return False
+            absolute = os.path.normcase(os.path.realpath(path))
+            return absolute != output and not (
+                excludes_backup[root] and self._contains_path(backup_folder, absolute))
+
+        def add(kind, source, archive):
+            items.append((kind, source, archive.replace('\\', '/')))
+            if progress and len(items) % 500 == 0:
+                progress.emit("count", len(items), 0)
+
+        if os.path.isdir(self.wb_dir):
+            for root, dirs, files in os.walk(self.wb_dir, onerror=self._walk_error):
+                rel = os.path.relpath(root, self.wb_dir)
+                dirs[:] = [d for d in dirs
+                           if not self._path_excluded_in_wb(os.path.normpath(os.path.join(rel, d)))
+                           and allowed(os.path.join(root, d), self.wb_dir)]
+                is_session_tree = rel.replace('\\', '/').split('/')[0].lower() == 'sessions'
+                for name in files:
+                    src = os.path.join(root, name)
+                    folded = name.lower()
+                    if (folded in self.WB_EXCLUDE_FILES or folded.startswith('workbuddy.db.bak.')
+                            or not allowed(src, self.wb_dir)):
+                        continue
+                    if selected_bodies is not None and is_session_tree and (
+                            rel.lower() != 'sessions' or name not in selected_bodies):
+                        continue
+                    add('wb', src, os.path.join('.workbuddy', os.path.normpath(os.path.join(rel, name))))
+
         if os.path.isdir(self.ws_root):
             for name in os.listdir(self.ws_root):
-                p = os.path.join(self.ws_root, name)
-                if not os.path.isdir(p):
+                path = os.path.join(self.ws_root, name)
+                if not os.path.isdir(path) or not allowed(path, self.ws_root):
                     continue
-                if selected_ws is not None and name not in selected_ws:
+                if (selected_ws is not None and name not in selected_ws) or self._workspace_path_excluded(name):
                     continue
-                for r, ds, fs in os.walk(p):
-                    rel = os.path.relpath(r, p)
-                    if self._workspace_path_excluded(rel):
-                        ds.clear()
-                        continue
-                    ds[:] = [d for d in ds if not self._workspace_path_excluded(os.path.join(rel, d))]
-                    for f in fs:
-                        arc_rel = os.path.join('workspaces', name, rel, f) if rel != '.' else os.path.join('workspaces', name, f)
-                        if self._workspace_path_excluded(arc_rel):
-                            continue
-                        fp = os.path.join(r, f)
-                        items.append(('ws', fp, arc_rel.replace('\\', '/')))
-                        if progress and len(items) % 500 == 0:
-                            progress.emit("count", len(items), 0)
+                for root, dirs, files in os.walk(path, onerror=self._walk_error):
+                    rel = os.path.relpath(root, path)
+                    dirs[:] = [d for d in dirs
+                               if not self._workspace_path_excluded(os.path.join(rel, d))
+                               and allowed(os.path.join(root, d), self.ws_root)]
+                    for filename in files:
+                        source = os.path.join(root, filename)
+                        arc = os.path.normpath(os.path.join('workspaces', name, rel, filename))
+                        if not self._workspace_path_excluded(arc) and allowed(source, self.ws_root):
+                            add('ws', source, arc)
         return items
 
     def _current_user_id(self, db_path):
@@ -736,87 +780,66 @@ class BackupEngine:
             LOG.warning(f"读取账号 user_id 失败: {e}")
             return ''
 
-    def _align_user_ids(self, db_path, target_user_id, progress=None):
-        """把恢复进来的对话 / 自动化任务统一归属到当前登录账号，
-        否则 WorkBuddy 界面会因 user_id 不匹配而过滤掉、看不到恢复的数据。"""
-        if not target_user_id:
-            return
-        try:
-            conn = sqlite3.connect(db_path)
-            cur = conn.cursor()
-            n_s = n_a = 0
-            try:
-                cur.execute(
-                    "UPDATE sessions SET user_id = ? "
-                    "WHERE user_id IS NULL OR user_id != ?",
-                    (target_user_id, target_user_id))
-                n_s = cur.rowcount or 0
-            except sqlite3.Error:
-                pass
-            try:
-                cur.execute(
-                    "UPDATE automations SET owner_user_id = ? "
-                    "WHERE owner_user_id IS NULL OR owner_user_id != ?",
-                    (target_user_id, target_user_id))
-                n_a = cur.rowcount or 0
-            except sqlite3.Error:
-                pass
-            conn.commit()
-            conn.close()
-            if progress:
-                progress.emit(
-                    "log", f"账号归属对齐：对话 {n_s} 条、自动化 {n_a} 条 → 当前登录账号")
-        except Exception as e:
-            LOG.warning(f"账号归属对齐失败: {e}")
+    @staticmethod
+    def _snapshot_db(source, target):
+        """复制 SQLite 的一致快照，无需写入源库或依赖 WAL 检查点。"""
+        uri = Path(source).resolve().as_uri() + "?mode=ro"
+        wait_until = time.monotonic() + 15
 
-    def _checkpoint_db(self):
-        """备份前把 WAL 日志合并进主数据库文件，确保备份包含全部最新数据。"""
-        try:
-            db = os.path.join(self.wb_dir, 'workbuddy.db')
-            if os.path.exists(db):
-                conn = sqlite3.connect(db, timeout=3)
-                conn.execute("PRAGMA wal_checkpoint(FULL)")
-                conn.close()
-        except Exception as e:
-            LOG.warning(f"wal checkpoint 失败（不影响备份继续）: {e}")
+        def check_lock(status, _remaining, _total):
+            if status in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED} and time.monotonic() >= wait_until:
+                raise TimeoutError("WorkBuddy 数据库持续占用，请关闭后再试。")
+
+        with closing(sqlite3.connect(uri, uri=True, timeout=3)) as src, closing(sqlite3.connect(target)) as dst:
+            src.backup(dst, pages=256, progress=check_lock, sleep=0.25)
+            if dst.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+                raise sqlite3.DatabaseError("WorkBuddy 数据库快照未通过完整性检查。")
 
     def backup(self, out_path, progress=None, selected_ids=None, selected_ws=None):
-        self._checkpoint_db()
-        items = self.collect_items(progress, selected_ws)
+        selected_ids = self._selection_names(selected_ids)
+        selected_ws = self._selection_names(selected_ws)
+        items = self.collect_items(progress, selected_ws, selected_ids, out_path)
+        if not items:
+            return 0, 0, 0
         total = len(items)
-        written = 0
-        skipped = 0
-        os.makedirs(os.path.dirname(out_path) if os.path.dirname(out_path) else '.', exist_ok=True)
-        manifest = {
-            "version": APP_VERSION,
-            "created_at": datetime.now().isoformat(),
-            "source_user": os.environ.get("USERNAME") or os.environ.get("USER") or "unknown",
-            "source_user_id": self._current_user_id(os.path.join(self.wb_dir, 'workbuddy.db')),
-            "source_wb_dir": self.wb_dir,
-            "source_workspaces_root": self.ws_root,
-            "item_count": total,
-            "selected_sessions": selected_ids or [],
-            "selected_workspaces": selected_ws or [],
-        }
-        with zipfile.ZipFile(out_path, 'w', zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr('backup_manifest.json', json.dumps(manifest, ensure_ascii=False, indent=2))
-            for i, (kind, src, arc) in enumerate(items):
-                if not os.path.isfile(src):
-                    skipped += 1
-                    continue
-                try:
+        folder = os.path.dirname(os.path.abspath(out_path))
+        os.makedirs(folder, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".wb_backup_", dir=folder) as staging:
+            partial = os.path.join(staging, "archive.partial")
+            snapshot = os.path.join(staging, "workbuddy.db")
+            db = next((src for kind, src, arc in items
+                       if kind == 'wb' and arc.casefold() == '.workbuddy/workbuddy.db'), None)
+            if db is not None:
+                self._snapshot_db(db, snapshot)
+            with zipfile.ZipFile(partial, 'w', zipfile.ZIP_DEFLATED) as zf:
+                manifest = {
+                    "version": APP_VERSION,
+                    "created_at": datetime.now().isoformat(),
+                    "source_user": os.environ.get("USERNAME") or os.environ.get("USER") or "unknown",
+                    "source_user_id": self._current_user_id(snapshot) if db is not None else "",
+                    "source_wb_dir": self.wb_dir,
+                    "source_workspaces_root": self.ws_root,
+                    "item_count": total,
+                    "selection_version": 2,
+                    "selected_sessions": selected_ids,
+                    "selected_workspaces": selected_ws,
+                }
+                zf.writestr('backup_manifest.json', json.dumps(manifest, ensure_ascii=False, indent=2))
+                for i, (kind, src, arc) in enumerate(items, 1):
+                    # 任何读取失败都不把不完整文件暴露为可恢复的 ZIP。
+                    if kind == 'wb' and arc.casefold() == '.workbuddy/workbuddy.db':
+                        src = snapshot
+                    if not os.path.isfile(src):
+                        raise FileNotFoundError(f"备份期间文件消失，未保存不完整备份：{arc}")
                     zf.write(src, arc)
-                    written += 1
-                except PermissionError:
-                    skipped += 1
-                except Exception as e:
-                    skipped += 1
-                    LOG.warning(f"备份跳过 {src}: {e}")
-                if progress and i % 200 == 0:
-                    progress.emit("progress", i + 1, total)
+                    if progress and i % 200 == 0:
+                        progress.emit("progress", i, total)
+            with open(partial, 'rb+') as finished:
+                os.fsync(finished.fileno())
+            os.replace(partial, out_path)
         if progress:
             progress.emit("progress", total, total)
-        return written, skipped, total
+        return total, 0, total
 
     def restore(self, zip_path, progress=None, selected_ids=None, selected_ws=None):
         current_user = os.environ.get("USERNAME") or os.environ.get("USER") or "unknown"
@@ -834,219 +857,237 @@ class BackupEngine:
                 source_uid = manifest.get("source_user_id", "") or ""
                 old_wb = manifest.get("source_wb_dir", self.wb_dir)
                 old_ws = manifest.get("source_workspaces_root", self.ws_root)
-                if not selected_ids:
-                    selected_ids = manifest.get("selected_sessions") or None
-                if not selected_ws:
-                    selected_ws = manifest.get("selected_workspaces") or None
+                exact_selection = manifest.get("selection_version") == 2
+                if selected_ids is None:
+                    selected_ids = manifest.get("selected_sessions")
+                    if not exact_selection:
+                        selected_ids = selected_ids or None
+                if selected_ws is None:
+                    selected_ws = manifest.get("selected_workspaces")
+                    if not exact_selection:
+                        selected_ws = selected_ws or None
 
+            selected_ids = self._selection_names(selected_ids)
+            selected_ws = self._selection_names(selected_ws)
             os.makedirs(self.wb_dir, exist_ok=True)
 
+            # 路径修复只修改待导入的副本，从不重写目标设备已有的数据。
+            source_wb = os.path.join(temp_dir, '.workbuddy')
+            self._fix_paths(source_wb, self.ws_root, old_user, current_user, old_wb, old_ws, progress)
+
             # 1) 合并对话索引（仅选中对话）
-            src_db = os.path.join(temp_dir, '.workbuddy', 'workbuddy.db')
+            src_db = os.path.join(source_wb, 'workbuddy.db')
             dst_db = os.path.join(self.wb_dir, 'workbuddy.db')
-            local_uid = self._current_user_id(dst_db)   # 合并前先记录本机账号
+            target_uid = self._current_user_id(dst_db) or source_uid
+            rollback = None
             if os.path.exists(src_db):
                 if progress:
                     progress.emit("log", "正在合并对话索引 workbuddy.db ...")
-                self._merge_sessions_db(src_db, dst_db, selected_ids, progress)
+                rollback = self._merge_sessions_db(src_db, dst_db, selected_ids, progress, target_uid)
             else:
                 if progress:
                     progress.emit("log", "[警告] 备份包内未找到 workbuddy.db，跳过对话索引合并")
 
-            # 1.5) 账号归属对齐：把恢复的数据挂到当前登录账号名下，
-            #      否则 WorkBuddy 界面会因 user_id 不匹配而过滤掉、看不到恢复结果
-            target_uid = local_uid or source_uid
-            if target_uid:
-                if progress:
-                    progress.emit("log", "正在对齐账号归属（确保界面能显示）...")
-                self._align_user_ids(dst_db, target_uid, progress)
-            else:
-                if progress:
-                    progress.emit("log",
-                                  "[提示] 本机未检测到账号信息，请先启动并登录 WorkBuddy，"
-                                  "再关闭它执行恢复（同账号才能显示恢复的对话与自动化任务）")
+            try:
+                # 2) 复制选中对话正文
+                src_sessions = os.path.join(temp_dir, '.workbuddy', 'sessions')
+                if os.path.isdir(src_sessions) and selected_ids is not None:
+                    if progress:
+                        progress.emit("log", f"正在恢复 {len(selected_ids)} 个对话内容...")
+                    if selected_ids:
+                        dst_sessions = os.path.join(self.wb_dir, 'sessions')
+                        if os.path.exists(dst_sessions) and self._is_link(dst_sessions):
+                            raise OSError("目标对话目录是链接；为避免写入其他位置，已停止。")
+                        os.makedirs(dst_sessions, exist_ok=True)
+                        for sid in selected_ids:
+                            source = os.path.join(src_sessions, f"{sid}.json")
+                            if os.path.exists(source):
+                                self._copy_file(source, os.path.join(dst_sessions, f"{sid}.json"))
+                elif os.path.isdir(src_sessions):
+                    if progress:
+                        progress.emit("log", "正在恢复全部对话内容...")
+                    self._copytree_merge(src_sessions, os.path.join(self.wb_dir, 'sessions'))
 
-            # 2) 复制选中对话正文
-            src_sessions = os.path.join(temp_dir, '.workbuddy', 'sessions')
-            if os.path.isdir(src_sessions) and selected_ids:
-                if progress:
-                    progress.emit("log", f"正在恢复 {len(selected_ids)} 个对话内容...")
-                dst_sessions = os.path.join(self.wb_dir, 'sessions')
-                os.makedirs(dst_sessions, exist_ok=True)
-                for sid in selected_ids:
-                    s = os.path.join(src_sessions, f"{sid}.json")
-                    if os.path.exists(s):
-                        try:
-                            shutil.copy2(s, os.path.join(dst_sessions, f"{sid}.json"))
-                        except Exception as e:
-                            LOG.warning(f"复制对话 {sid} 失败: {e}")
-            elif os.path.isdir(src_sessions) and not selected_ids:
-                if progress:
-                    progress.emit("log", "正在恢复全部对话内容...")
-                dst_sessions = os.path.join(self.wb_dir, 'sessions')
-                self._copytree_merge(src_sessions, dst_sessions)
+                # 3) 恢复选中项目空间
+                src_ws = os.path.join(temp_dir, 'workspaces')
+                if os.path.isdir(src_ws):
+                    names = selected_ws if selected_ws is not None else [
+                        d for d in os.listdir(src_ws) if os.path.isdir(os.path.join(src_ws, d))
+                    ]
+                    if progress:
+                        progress.emit("log", f"正在恢复 {len(names)} 个项目空间...")
+                    for name in names:
+                        source = os.path.join(src_ws, name)
+                        if os.path.isdir(source):
+                            self._copytree_merge(source, os.path.join(self.ws_root, name))
+            except OSError as error:
+                # 文件写入与 SQLite 事务无法原子提交。保留回滚快照并报告
+                # 部分完成；不得让用户误以为对话与项目均已恢复。
+                detail = f"恢复文件中断：{error}。部分数据可能已写入，请保留原 ZIP。"
+                if rollback:
+                    detail += f" 恢复前数据库快照：{rollback}"
+                raise RuntimeError(detail) from error
 
-            # 3) 恢复选中项目空间
-            src_ws = os.path.join(temp_dir, 'workspaces')
-            if os.path.isdir(src_ws):
-                if selected_ws:
-                    names = selected_ws
-                else:
-                    names = [d for d in os.listdir(src_ws)
-                             if os.path.isdir(os.path.join(src_ws, d))]
-                if progress:
-                    progress.emit("log", f"正在恢复 {len(names)} 个项目空间...")
-                os.makedirs(self.ws_root, exist_ok=True)
-                for name in names:
-                    s = os.path.join(src_ws, name)
-                    d = os.path.join(self.ws_root, name)
-                    if os.path.isdir(s):
-                        self._copytree_merge(s, d)
-
-            # 4) 路径修复
-            if progress:
-                progress.emit("log", "正在修复跨设备路径...")
-            self._fix_paths(self.wb_dir, self.ws_root, old_user, current_user, old_wb, old_ws, progress)
             if progress:
                 progress.emit("log", "恢复完成，请重新启动 WorkBuddy 并登录同一账号。")
             return True
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
-    def _merge_sessions_db(self, src_db, dst_db, selected_ids, progress=None):
-        """把备份库中的所有业务表合并进本机库（换电脑 100% 无损的关键）：
-        - sessions：勾选了哪些就合并哪些对话
-        - automations / automation_runs / buddy_snapshots / workspaces / session_usage 等：
-          整表合并（INSERT OR REPLACE），保证自动化任务、空间登记、对话快照一并还原
-        本机无库则直接写入。"""
-        try:
-            if not os.path.exists(dst_db):
-                shutil.copy2(src_db, dst_db)
-                if progress:
-                    progress.emit("log", "本机尚无数据表，已直接写入备份库。")
-                return True
-            bak = f"{dst_db}.bak.{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-            try:
-                shutil.copy2(dst_db, bak)
-                if progress:
-                    progress.emit("log", f"已备份当前数据表 -> {os.path.basename(bak)}")
-            except Exception as e:
-                LOG.warning(f"备份当前数据表失败: {e}")
+    @staticmethod
+    def _selection_names(values):
+        if values is None:
+            return None
+        if not isinstance(values, (list, tuple, set)):
+            raise ValueError("备份中的选择记录格式错误。")
+        names = [str(value) for value in values]
+        if any(not value or value.rstrip(" .") != value or value in {".", ".."} or
+               any(ord(char) < 32 or char in '/:*?"<>|' or char == chr(92) for char in value) for value in names):
+            raise ValueError("备份中的对话或工作空间名称无效。")
+        return list(dict.fromkeys(names))
 
-            conn = sqlite3.connect(dst_db)
-            try:
-                conn.execute("ATTACH DATABASE ? AS src", (src_db,))
-                src_tables = [r[0] for r in conn.execute(
-                    "SELECT name FROM src.sqlite_master WHERE type='table' "
-                    "AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%drizzle%'")]
-                total_rows = 0
-                merged = 0
-                for t in src_tables:
-                    try:
-                        src_cols = [r[1] for r in conn.execute(f'PRAGMA src.table_info("{t}")')]
-                        dst_cols = [r[1] for r in conn.execute(f'PRAGMA main.table_info("{t}")')]
-                        cols = [c for c in src_cols if c in dst_cols]
-                        if not cols:
-                            continue
-                        collist = ", ".join(f'"{c}"' for c in cols)
-                        if t == 'sessions' and selected_ids:
-                            ph = ", ".join("?" for _ in selected_ids)
-                            sql = (f'INSERT OR REPLACE INTO main.sessions ({collist}) '
-                                   f'SELECT {collist} FROM src.sessions WHERE id IN ({ph})')
-                            cur = conn.execute(sql, tuple(str(x) for x in selected_ids))
-                        else:
-                            sql = (f'INSERT OR REPLACE INTO main."{t}" ({collist}) '
-                                   f'SELECT {collist} FROM src."{t}"')
-                            cur = conn.execute(sql)
-                        n = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
-                        total_rows += n
-                        merged += 1
-                        if progress:
-                            progress.emit("log", f"  合并 {t}：{n} 行")
-                    except Exception as e:
-                        LOG.warning(f"合并表 {t} 失败: {e}")
-                        if progress:
-                            progress.emit("log", f"[警告] 表 {t} 合并跳过: {e}")
-                conn.commit()
-                if progress:
-                    progress.emit("log", f"已合并 {merged} 张数据表（共 {total_rows} 行）")
-                return True
-            finally:
-                try:
-                    conn.execute("DETACH DATABASE src")
-                except Exception:
-                    pass
-                conn.close()
-        except Exception as e:
-            LOG.error(f"合并对话索引失败: {e}")
+    @staticmethod
+    def _quote_identifier(value):
+        return '"' + value.replace('"', '""') + '"'
+
+    @staticmethod
+    def _selected_sessions_table(conn, selected_ids):
+        if selected_ids is not None:
+            conn.execute("CREATE TEMP TABLE wb_selected_sessions (id TEXT PRIMARY KEY)")
+            conn.executemany("INSERT INTO wb_selected_sessions VALUES (?)", ((sid,) for sid in selected_ids))
+
+    def _merge_sessions_db(self, src_db, dst_db, selected_ids, progress=None, target_user_id=""):
+        """以事务写入恢复项；现有记录不会被批量改写账号。"""
+        owner_columns = {"sessions": "user_id", "automations": "owner_user_id"}
+        quote = self._quote_identifier
+        if not os.path.exists(dst_db):
+            with tempfile.TemporaryDirectory(prefix=".wb_restore_db_", dir=os.path.dirname(dst_db)) as stage:
+                fresh = os.path.join(stage, "restored.db")
+                self._snapshot_db(src_db, fresh)
+                with closing(sqlite3.connect(fresh)) as conn, conn:
+                    self._selected_sessions_table(conn, selected_ids)
+                    if selected_ids is not None:
+                        conn.execute("DELETE FROM sessions WHERE id IS NULL OR CAST(id AS TEXT) NOT IN "
+                                     "(SELECT id FROM wb_selected_sessions)")
+                    for table, owner in owner_columns.items():
+                        cols = [row[1] for row in conn.execute(f"PRAGMA table_info({quote(table)})")]
+                        if target_user_id and owner in cols:
+                            conn.execute(f"UPDATE {quote(table)} SET {quote(owner)} = ?", (target_user_id,))
+                os.replace(fresh, dst_db)
             if progress:
-                progress.emit("log", f"[错误] 合并对话索引失败: {e}")
-            return False
+                progress.emit("log", "已按所选对话写入新数据库。")
+            return
+
+        bak = f"{dst_db}.bak.{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"
+        with tempfile.TemporaryDirectory(prefix=".wb_restore_db_", dir=os.path.dirname(dst_db)) as stage:
+            rollback = os.path.join(stage, "previous.db")
+            self._snapshot_db(dst_db, rollback)
+            os.replace(rollback, bak)
+        if progress:
+            progress.emit("log", f"已备份当前数据表 -> {os.path.basename(bak)}")
+
+        with closing(sqlite3.connect(dst_db)) as conn, conn:
+            conn.execute("ATTACH DATABASE ? AS src", (src_db,))
+            self._selected_sessions_table(conn, selected_ids)
+            tables = [row[0] for row in conn.execute(
+                "SELECT name FROM src.sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%drizzle%'")]
+            if selected_ids and "sessions" not in tables:
+                raise sqlite3.DatabaseError("备份数据库没有对话索引表。")
+            for table in tables:
+                name = quote(table)
+                src_cols = [row[1] for row in conn.execute(f"PRAGMA src.table_info({name})")]
+                dst_cols = {row[1] for row in conn.execute(f"PRAGMA main.table_info({name})")}
+                cols = [col for col in src_cols if col in dst_cols]
+                if table == 'sessions' and "id" not in cols:
+                    raise sqlite3.DatabaseError("源或目标数据库的对话索引格式不兼容。")
+                if not cols:
+                    if progress:
+                        progress.emit("log", f"[提示] 目标数据库没有可合并的表：{table}")
+                    continue
+                owner = owner_columns.get(table)
+                import_cols = [quote(col) for col in cols]
+                select_cols = ["?" if owner == col and target_user_id else quote(col) for col in cols]
+                parameters = (target_user_id,) if owner in cols and target_user_id else ()
+                where = ""
+                if table == 'sessions' and selected_ids is not None:
+                    where = " WHERE CAST(id AS TEXT) IN (SELECT id FROM wb_selected_sessions)"
+                cur = conn.execute(f"INSERT OR REPLACE INTO main.{name} ({', '.join(import_cols)}) "
+                                   f"SELECT {', '.join(select_cols)} FROM src.{name}{where}", parameters)
+                if progress:
+                    progress.emit("log", f"  合并 {table}：{cur.rowcount} 行")
+        return bak
+
+    @staticmethod
+    def _copy_file(src, dst):
+        with tempfile.TemporaryDirectory(prefix=".wb_restore_file_", dir=os.path.dirname(dst)) as stage:
+            temporary = os.path.join(stage, "restored")
+            shutil.copy2(src, temporary)
+            os.replace(temporary, dst)
 
     def _copytree_merge(self, src, dst):
-        for root, dirs, files in os.walk(src):
+        for root, dirs, files in os.walk(src, onerror=self._walk_error):
             rel = os.path.relpath(root, src)
             target_dir = os.path.join(dst, rel) if rel != '.' else dst
+            if os.path.exists(target_dir) and self._is_link(target_dir):
+                raise OSError(f"目标目录是链接，已停止：{target_dir}")
             os.makedirs(target_dir, exist_ok=True)
             for f in files:
-                s = os.path.join(root, f)
-                d = os.path.join(target_dir, f)
-                try:
-                    shutil.copy2(s, d)
-                except Exception as e:
-                    LOG.warning(f"复制失败 {s} -> {d}: {e}")
+                self._copy_file(os.path.join(root, f), os.path.join(target_dir, f))
 
     def _fix_paths(self, wb_dir, ws_root, old_user, new_user, old_wb, old_ws, progress):
-        # 修复 app/sessions.json
-        sessions_json = os.path.join(wb_dir, 'app', 'sessions.json')
-        if os.path.exists(sessions_json):
-            try:
-                with open(sessions_json, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                changed = False
-                for s in data.get("sessions", []):
-                    wd = s.get("workDir", "")
-                    if old_user in wd or old_ws in wd:
-                        s["workDir"] = wd.replace(old_ws, ws_root).replace(f"C:\\Users\\{old_user}\\", f"C:\\Users\\{new_user}\\")
-                        changed = True
-                if changed:
-                    with open(sessions_json, 'w', encoding='utf-8') as f:
-                        json.dump(data, f, ensure_ascii=False, indent=2)
-            except Exception as e:
-                LOG.warning(f"修复 sessions.json 失败: {e}")
+        slash = chr(92)
+        pairs = [(old_ws, ws_root), (old_wb, self.wb_dir)]
+        if isinstance(old_user, str) and old_user and isinstance(new_user, str) and new_user:
+            pairs.append((f"C:{slash}Users{slash}{old_user}", f"C:{slash}Users{slash}{new_user}"))
 
-        # 修复 workbuddy.db
+        def map_path(value):
+            if not isinstance(value, str):
+                return value
+            for old, new in pairs:
+                if not isinstance(old, str) or not old:
+                    continue
+                old = old.rstrip("/" + slash)
+                if not old:
+                    continue
+                lead = value[:len(old)]
+                if lead.casefold() == old.casefold() and (
+                        len(value) == len(old) or value[len(old)] in ("/", slash)):
+                    return new.rstrip("/" + slash) + value[len(old):]
+            return value
+
         db_path = os.path.join(wb_dir, 'workbuddy.db')
         if os.path.exists(db_path):
-            try:
-                import sqlite3
-                conn = sqlite3.connect(db_path)
-                cur = conn.cursor()
-                cur.execute("UPDATE sessions SET cwd = REPLACE(cwd, ?, ?)", (old_ws, ws_root))
-                cur.execute("UPDATE sessions SET cwd = REPLACE(cwd, ?, ?)", (f"C:\\Users\\{old_user}\\", f"C:\\Users\\{new_user}\\"))
-                cur.execute("UPDATE workspaces SET path = REPLACE(path, ?, ?)", (old_ws, ws_root))
-                cur.execute("UPDATE workspaces SET path = REPLACE(path, ?, ?)", (f"C:\\Users\\{old_user}\\", f"C:\\Users\\{new_user}\\"))
-                conn.commit()
-                conn.close()
-            except Exception as e:
-                LOG.warning(f"修复 workbuddy.db 失败: {e}")
+            with closing(sqlite3.connect(db_path)) as conn, conn:
+                conn.create_function("wb_restore_path", 1, map_path, deterministic=True)
+                for table, column in (("sessions", "cwd"), ("workspaces", "path")):
+                    present = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+                    if column not in present:
+                        continue
+                    conn.execute(f"UPDATE {table} SET {column} = wb_restore_path({column}) "
+                                 f"WHERE {column} != wb_restore_path({column})")
 
-        # 修复 sessions/ 下的每个 json
-        sessions_dir = os.path.join(wb_dir, 'sessions')
-        if os.path.isdir(sessions_dir):
-            for fn in os.listdir(sessions_dir):
-                if not fn.endswith('.json'):
-                    continue
-                fp = os.path.join(sessions_dir, fn)
+        # 只改已知路径字段；聊天消息或命令正文不得因包含旧路径而被替换。
+        path_fields = {"workDir", "cwd", "path", "filePath", "workspacePath"}
+
+        def update_fields(obj):
+            if isinstance(obj, dict):
+                for key, value in obj.items():
+                    obj[key] = map_path(value) if key in path_fields and isinstance(value, str) else update_fields(value)
+            elif isinstance(obj, list):
+                for idx, value in enumerate(obj):
+                    obj[idx] = update_fields(value)
+            return obj
+
+        sessions_dir = Path(wb_dir) / 'sessions'
+        if sessions_dir.is_dir():
+            for file in sessions_dir.glob('*.json'):
                 try:
-                    with open(fp, 'r', encoding='utf-8') as f:
-                        text = f.read()
-                    if old_user in text or old_ws in text:
-                        text = text.replace(old_ws, ws_root).replace(f"C:\\Users\\{old_user}\\", f"C:\\Users\\{new_user}\\")
-                        with open(fp, 'w', encoding='utf-8') as f:
-                            f.write(text)
-                except Exception as e:
-                    LOG.warning(f"修复 sessions/{fn} 失败: {e}")
+                    data = json.loads(file.read_text(encoding='utf-8'))
+                    # 快照中暂存的副本失败不会覆盖目标文件。
+                    file.write_text(json.dumps(update_fields(data), ensure_ascii=False), encoding='utf-8')
+                except (ValueError, OSError) as e:
+                    LOG.warning(f"修复 sessions/{file.name} 路径失败: {e}")
 
     def get_default_backup_folder(self):
         return os.path.join(self.save_root, "WorkBuddy备份")
@@ -1135,26 +1176,39 @@ def scan_local_workspaces(ws_root):
     return items
 
 
+def scan_backup_catalog(zip_path):
+    """只读取备份的主索引，不把工作空间中同名数据库误认成会话库。"""
+    with tempfile.TemporaryDirectory(prefix="wb_scan_") as tmp, zipfile.ZipFile(zip_path, 'r') as zf:
+        members = set(zf.namelist())
+        data = {}
+        if 'backup_manifest.json' in members:
+            data = json.loads(zf.read('backup_manifest.json').decode('utf-8'))
+            if not isinstance(data, dict):
+                raise ValueError("无法读取备份清单。")
+        root = Path(tmp)
+        db = root / 'workbuddy.db'
+        for candidate in ('.workbuddy/workbuddy.db', 'workbuddy.db'):
+            if candidate in members:
+                with zf.open(candidate) as source, db.open('wb') as target:
+                    shutil.copyfileobj(source, target)
+                break
+        legacy = '.workbuddy/app/sessions.json'
+        if legacy in members:
+            path = root / 'app' / 'sessions.json'
+            path.parent.mkdir()
+            with zf.open(legacy) as source, path.open('wb') as target:
+                shutil.copyfileobj(source, target)
+        rows = scan_local_sessions(tmp)
+        chosen = data.get("selected_sessions")
+        if chosen is not None and (data.get("selection_version") == 2 or chosen):
+            chosen_set = set(BackupEngine._selection_names(chosen))
+            rows = [row for row in rows if row['id'] in chosen_set]
+        return rows, scan_workspace_map(db)
+
+
 def scan_backup_sessions(zip_path):
-    """从备份 zip 读取对话列表"""
-    rows = []
-    tmp = tempfile.mkdtemp(prefix="wb_scan_")
-    try:
-        with zipfile.ZipFile(zip_path, 'r') as zf:
-            db_member = None
-            for n in zf.namelist():
-                if n.endswith('/workbuddy.db') or n == 'workbuddy.db':
-                    db_member = n
-                    break
-            if db_member:
-                zf.extract(db_member, tmp)
-                wb_dir = os.path.dirname(os.path.join(tmp, db_member))
-                rows = scan_local_sessions(wb_dir)
-    except Exception as e:
-        LOG.warning(f"读取备份包会话失败: {e}")
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-    return rows
+    """兼容调用；备份页可一次读取对话和空间索引。"""
+    return scan_backup_catalog(zip_path)[0]
 
 
 def scan_backup_workspaces(zip_path):
@@ -2356,7 +2410,7 @@ class TransparentMacWindow(QMainWindow):
     @staticmethod
     def _make_emoji_icon(size: int = 256) -> QIcon:
         # 优先加载打包进 exe / 程序目录的正式图标
-        for base in (getattr(sys, '_MEIPASS', ''), get_app_dir()):
+        for base in (getattr(sys, '_MEIPASS', ''), str(Path(__file__).resolve().parent.parent), get_app_dir()):
             if not base:
                 continue
             ico = os.path.join(base, 'WorkBuddyBackup.ico')
@@ -3257,7 +3311,7 @@ class TransparentMacWindow(QMainWindow):
             AppDialog.show_error(self, "打开失败", f"无法打开目录：\n{folder}\n\n{e}")
 
     def on_delete_zip(self):
-        """删除当前选中的备份包（二次确认后移入回收站，失败则直接删除）。"""
+        """确认后移入系统回收站；失败时保留备份。"""
         zip_path = getattr(self, 'restore_zip', '')
         if not zip_path or not os.path.exists(zip_path):
             AppDialog.show_warning(self, "未选择备份包", "请先在上方下拉框选择要删除的备份包。")
@@ -3267,10 +3321,10 @@ class TransparentMacWindow(QMainWindow):
         if not AppDialog.ask_question(
                 self, "删除备份包",
                 f"确定要删除这个备份包吗？\n\n{name}\n大小：{size}\n\n"
-                f"删除后不可恢复（会先移入回收站，可在回收站还原）。",
+                f"将移入回收站；若该位置不支持回收站，会保留原文件。",
                 ok_text="删除", cancel_text="取消"):
             return
-        ok, err = self._trash_or_delete(zip_path)
+        ok, err = self._move_to_recycle_bin(zip_path)
         if ok:
             self.log(f"[删除] 已删除备份包：{name}")
             self.flash_status(f"已删除备份包：{name}")
@@ -3280,44 +3334,16 @@ class TransparentMacWindow(QMainWindow):
             AppDialog.show_error(self, "删除失败", f"无法删除该备份包：\n{name}\n\n{err}")
 
     @staticmethod
-    def _trash_or_delete(path):
-        """优先移入回收站（可还原），失败时回退为直接删除。"""
+    def _move_to_recycle_bin(path):
+        """只调用可恢复的回收站操作，不回退为永久删除。"""
         try:
-            import ctypes
-            from ctypes import wintypes
-
-            class SHFILEOPSTRUCTW(ctypes.Structure):
-                _fields_ = [
-                    ("hwnd", wintypes.HWND),
-                    ("wFunc", wintypes.UINT),
-                    ("pFrom", wintypes.LPCWSTR),
-                    ("pTo", wintypes.LPCWSTR),
-                    ("fFlags", ctypes.c_uint16),
-                    ("fAnyOperationsAborted", wintypes.BOOL),
-                    ("hNameMappings", ctypes.c_void_p),
-                    ("lpszProgressTitle", wintypes.LPCWSTR),
-                ]
-
-            FO_DELETE = 3
-            FOF_ALLOWUNDO = 0x0040
-            FOF_NOCONFIRMATION = 0x0010
-            FOF_SILENT = 0x0004
-            FOF_NOERRORUI = 0x0400
-            op = SHFILEOPSTRUCTW()
-            op.hwnd = None
-            op.wFunc = FO_DELETE
-            op.pFrom = path + "\0\0"
-            op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
-            ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
-            # 该 API 返回值不可靠，以文件是否消失为准
-            if not os.path.exists(path):
+            from PyQt6.QtCore import QFile
+            entry = QFile(os.path.abspath(path))
+            if entry.moveToTrash():
                 return True, ""
+            return False, entry.errorString()
         except Exception as e:
             LOG.warning(f"移入回收站失败: {e}")
-        try:
-            os.remove(path)
-            return (not os.path.exists(path)), ""
-        except Exception as e:
             return False, str(e)
 
     def on_zip_selected(self, index):
@@ -3347,36 +3373,17 @@ class TransparentMacWindow(QMainWindow):
             size, mtime = "-", ""
         self.lbl_zip.setText(f"{zip_path}    ·    {size}    ·    备份于 {mtime}")
         try:
-            rows = scan_backup_sessions(zip_path)
-            ws_paths = self._scan_backup_ws_map(zip_path)
+            rows, ws_paths = scan_backup_catalog(zip_path)
             self._fill_tree(self.tree_restore, rows, ws_paths)
             self.lbl_rs_count.setText(f"共 {len(rows)} 个对话（默认全选）")
             self.log(f"已读取备份包：{os.path.basename(zip_path)}，含 {len(rows)} 个对话")
         except Exception as e:
             LOG.error(f"读取备份包失败: {e}")
+            self.restore_zip = ""
+            self.tree_restore.clear()
+            self.lbl_rs_count.setText("共 0 个对话")
             AppDialog.show_error(self, "读取失败", f"无法读取该备份包：\n{e}")
         self._update_zip_manage_buttons()
-
-    def _scan_backup_ws_map(self, zip_path):
-        """从备份 zip 的 workbuddy.db 读取登记空间路径集合。"""
-        tmp = tempfile.mkdtemp(prefix="wb_wsmap_")
-        paths = set()
-        try:
-            with zipfile.ZipFile(zip_path, 'r') as zf:
-                db_member = None
-                for n in zf.namelist():
-                    if n.endswith('/workbuddy.db') or n == 'workbuddy.db':
-                        db_member = n
-                        break
-                if db_member:
-                    zf.extract(db_member, tmp)
-                    wb_dir = os.path.dirname(os.path.join(tmp, db_member))
-                    paths = scan_workspace_map(os.path.join(wb_dir, 'workbuddy.db'))
-        except Exception as e:
-            LOG.warning(f"读取备份包空间名失败: {e}")
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
-        return paths
 
     def on_pick_zip(self):
         zip_path, _ = QFileDialog.getOpenFileName(
@@ -3624,7 +3631,7 @@ class TransparentMacWindow(QMainWindow):
         tip = f"将备份 {len(ids)} 个对话"
         if ws:
             tip += f"、{len(ws)} 个项目空间"
-        tip += f"\n\n输出文件：\n{out_path}\n\n（对话索引与配置会完整备份）\n\n是否继续？"
+        tip += f"\n\n输出文件：\n{out_path}\n\n仅筛选对话正文和工作空间。完整数据库索引及配置仍会备份，请勿公开分享 ZIP。\n\n是否继续？"
         if not AppDialog.ask_question(self, "确认备份", tip, ok_text="开始备份", cancel_text="取消"):
             return
         self.progress_backup.setValue(0)

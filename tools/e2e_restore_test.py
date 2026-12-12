@@ -1,144 +1,224 @@
 # -*- coding: utf-8 -*-
-"""端到端实测换电脑恢复：
-场景A：新电脑已登录（本机已有 user_id，且是另一个 user_id）—— 模拟"新电脑账号ID不同"
-场景B：新电脑全新（无数据库）
-验证点：恢复后 sessions 可见、user_id 归属当前账号、automations / workspaces 一并回来
-全程在临时目录操作，不碰真实数据。
-"""
+"""Synthetic-only backup/restore regression. Never reads a WorkBuddy profile."""
+from contextlib import closing
 import importlib.util
-import os
-import shutil
+import json
+from pathlib import Path
 import sqlite3
-import sys
 import tempfile
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = HERE
-spec = importlib.util.spec_from_file_location(
-    "wbbackup", os.path.join(ROOT, "WorkBuddy一键备份.py"))
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-
-REAL_WB = os.path.expanduser("~/.workbuddy")
-REAL_DB = os.path.join(REAL_WB, "workbuddy.db")
-FAKE_NEW_UID = "new-machine-user-id-0000"
+import unittest
+from unittest.mock import patch
+import zipfile
 
 
-def build_source(tmp, n=3):
-    """源：复制真实 db + 选中 n 条对话正文（模拟老电脑备份）"""
-    src = os.path.join(tmp, "src_wb")
-    os.makedirs(os.path.join(src, "sessions"), exist_ok=True)
-    shutil.copy2(REAL_DB, os.path.join(src, "workbuddy.db"))
-    conn = sqlite3.connect(os.path.join(src, "workbuddy.db"))
-    ids = [r[0] for r in conn.execute(
-        "SELECT id FROM sessions WHERE deleted_at IS NULL LIMIT ?", (n,))]
-    conn.close()
-    for sid in ids:
-        p = os.path.join(REAL_WB, "sessions", f"{sid}.json")
-        if os.path.exists(p):
-            shutil.copy2(p, os.path.join(src, "sessions", f"{sid}.json"))
-    return src, ids
+ROOT = Path(__file__).resolve().parent.parent
+spec = importlib.util.spec_from_file_location("wbbackup", ROOT / "src" / "WorkBuddy一键备份.py")
+app = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(app)
 
 
-def build_target_with_other_uid(tmp):
-    """目标A：新电脑已登录过（db 存在但 user_id 不同、会话为空）"""
-    dst = os.path.join(tmp, "dstA_wb")
-    os.makedirs(dst, exist_ok=True)
-    shutil.copy2(REAL_DB, os.path.join(dst, "workbuddy.db"))
-    conn = sqlite3.connect(os.path.join(dst, "workbuddy.db"))
-    cur = conn.cursor()
-    cur.execute("DELETE FROM sessions")
-    cur.execute("DELETE FROM automations")
-    cur.execute("DELETE FROM workspaces")
-    # 伪造"新电脑账号"：插入一条占位会话，user_id 为新的
-    try:
-        cur.execute(
-            "INSERT INTO sessions (id, user_id, title, cwd, created_at, updated_at) "
-            "VALUES (?,?,?,?,?,?)",
-            ("placeholder-1", FAKE_NEW_UID, "占位", "C:/tmp", 0, 0))
-    except Exception as e:
-        print("  插入占位会话失败:", e)
-    conn.commit()
-    conn.close()
-    return dst
+def sql(path, statement, params=()):
+    with closing(sqlite3.connect(path)) as conn, conn:
+        return conn.execute(statement, params).fetchall()
 
 
-def query(db):
-    conn = sqlite3.connect(db)
-    cur = conn.cursor()
-    s = cur.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
-    s_vis = cur.execute(
-        "SELECT COUNT(*) FROM sessions WHERE deleted_at IS NULL").fetchone()[0]
-    uids = [r[0] for r in cur.execute("SELECT DISTINCT user_id FROM sessions")]
-    a = cur.execute("SELECT COUNT(*) FROM automations").fetchone()[0]
-    a_uids = [r[0] for r in cur.execute(
-        "SELECT DISTINCT owner_user_id FROM automations")] if a else []
-    w = cur.execute("SELECT COUNT(*) FROM workspaces").fetchone()[0]
-    conn.close()
-    return s, s_vis, uids, a, a_uids, w
+def create_db(path, sessions, *, forbidden_title=None):
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.executescript("""
+            CREATE TABLE automations (id TEXT PRIMARY KEY, owner_user_id TEXT);
+            CREATE TABLE workspaces (path TEXT PRIMARY KEY);
+        """)
+        # Also supports a synthetic incompatible target to verify rollback.
+        constraint = "" if forbidden_title is None else " CHECK(title <> 'blocked')"
+        conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, user_id TEXT, title TEXT" + constraint +
+                     ", custom_title TEXT, cwd TEXT, created_at INTEGER, updated_at INTEGER, deleted_at INTEGER)")
+        conn.executemany("INSERT INTO sessions VALUES (?,?,?,NULL,?,1,2,NULL)", sessions)
 
 
-class Log:
-    def __init__(self):
-        self.lines = []
+class BackupRestoreTests(unittest.TestCase):
+    def setUp(self):
+        staging = tempfile.TemporaryDirectory(prefix="wbb_test_synthetic_")
+        self.addCleanup(staging.cleanup)
+        self.directory = Path(staging.name)
+        for folder in ("source", "source/sessions", "source-ws", "target", "target/sessions", "target-ws", "out"):
+            (self.directory / folder).mkdir()
+        source, ws = self.directory / "source", self.directory / "source-ws"
+        for name in ("one", "two"):
+            (ws / name).mkdir()
+            (ws / name / "file.txt").write_text(name, encoding="utf-8")
+        (source / "sessions" / "keep.json").write_text('{"message":"selected fixture"}', encoding="utf-8")
+        (source / "sessions" / "omit.json").write_text('{"message":"unselected fixture"}', encoding="utf-8")
+        self.db = source / "workbuddy.db"
+        create_db(self.db, [
+            ("keep", "old", "selected", str(ws / "one")),
+            ("omit", "old", "unselected", str(ws / "two")),
+        ])
+        sql(self.db, "INSERT INTO automations VALUES (?,?)", ("source-job", "old"))
+        sql(self.db, "INSERT INTO workspaces VALUES (?)", (str(ws / "one"),))
+        self.source = self.engine("source", "source-ws")
+        self.target = self.engine("target", "target-ws")
+        self.zip = self.directory / "out" / "backup.zip"
+        self.target_db = self.directory / "target" / "workbuddy.db"
+        # Discard application logging to avoid writing test error output to the repo.
+        logger = patch.object(app.LOG, "handlers", [])
+        logger.start()
+        self.addCleanup(logger.stop)
 
-    def emit(self, kind, *args):
-        if kind == "log":
-            self.lines.append(args[0])
+    def engine(self, data, ws, save_root="out"):
+        return app.BackupEngine(dict(app.DEFAULT_BACKUP_CONFIG,
+                                     workbuddy_dir=str(self.directory / data),
+                                     workspaces_root=str(self.directory / ws),
+                                     save_root=str(self.directory / save_root)))
 
+    def backup_selected(self):
+        self.source.backup(self.zip, selected_ids=["keep"], selected_ws=["one"])
 
-def run_case(name, dst_builder, expect_uid_override=None):
-    print(f"\n=== 场景 {name} ===")
-    tmp = tempfile.mkdtemp(prefix="wb_e2e_")
-    src, ids = build_source(tmp)
-    cfg = dict(mod.DEFAULT_BACKUP_CONFIG)
-    cfg["workbuddy_dir"] = src
-    cfg["workspaces_root"] = os.path.join(tmp, "src_ws")
-    cfg["save_root"] = tmp
-    engine_src = mod.BackupEngine(cfg)
-    zip_path = os.path.join(tmp, "backup.zip")
-    w, sk, tot = engine_src.backup(zip_path, None, ids, [])
-    print(f"备份: 写入 {w} 项，zip {os.path.getsize(zip_path)/1048576:.1f} MB，勾选 {len(ids)} 个对话")
-    with __import__('zipfile').ZipFile(zip_path) as zf:
-        mf = __import__('json').loads(zf.read('backup_manifest.json').decode('utf-8'))
-    print("  备份包记录 source_user_id =", mf.get('source_user_id'))
+    def test_live_committed_wal_is_in_consistent_snapshot(self):
+        with closing(sqlite3.connect(self.db)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            writer.execute("INSERT INTO sessions VALUES ('recent','old','recent',NULL,'',1,2,NULL)")
+            writer.commit()
+            wal = Path(str(self.db) + "-wal")
+            before = wal.read_bytes()
+            self.assertGreater(len(before), 0)
+            self.source.backup(self.zip)
+            self.assertEqual(wal.read_bytes(), before)
+            with zipfile.ZipFile(self.zip) as archive:
+                copy = self.directory / 'verify.db'
+                copy.write_bytes(archive.read('.workbuddy/workbuddy.db'))
+                self.assertNotIn('.workbuddy/workbuddy.db-wal', archive.namelist())
+                self.assertEqual(sql(copy, "SELECT id FROM sessions WHERE id='recent'"), [('recent',)])
 
-    dst = dst_builder(tmp)
-    cfg2 = dict(cfg)
-    cfg2["workbuddy_dir"] = dst
-    cfg2["workspaces_root"] = os.path.join(tmp, "dst_ws")
-    eng2 = mod.BackupEngine(cfg2)
-    lg = Log()
-    ok = eng2.restore(zip_path, lg, ids, [])
-    print("  恢复返回:", ok)
-    for line in lg.lines:
-        print("   [日志]", line)
+    def test_only_selected_conversation_bodies_and_project_files_are_in_archive(self):
+        self.backup_selected()
+        with zipfile.ZipFile(self.zip) as archive:
+            files = set(archive.namelist())
+            self.assertIn('.workbuddy/sessions/keep.json', files)
+            self.assertNotIn('.workbuddy/sessions/omit.json', files)
+            self.assertNotIn('workspaces/two/file.txt', files)
+            self.assertIn('workspaces/one/file.txt', files)
+            self.assertEqual(json.loads(archive.read("backup_manifest.json"))["item_count"], len(files) - 1)
+        self.assertEqual([row["id"] for row in app.scan_backup_sessions(self.zip)], ["keep"])
 
-    db = os.path.join(dst, "workbuddy.db")
-    s, s_vis, uids, a, a_uids, w2 = query(db)
-    print(f"  恢复后: sessions={s}(未删除{s_vis}) user_id={uids}")
-    print(f"          automations={a} owner={a_uids}  workspaces={w2}")
-    # 断言
-    have = {r[0] for r in sqlite3.connect(db).execute("SELECT id FROM sessions")}
-    missing = [i for i in ids if i not in have]
-    if name == "A":
-        ok_ids = not missing and FAKE_NEW_UID in uids
-        print("  判定:", "通过 ✅（对话归属新电脑账号，界面可显示）" if ok_ids else "失败 ❌")
-    else:
-        ok_ids = not missing and s_vis >= len(ids)
-        print("  判定:", "通过 ✅（全新电脑恢复成功）" if ok_ids else "失败 ❌")
-    print("  缺失对话:", missing if missing else "无")
-    return ok_ids
+    def test_failed_archive_write_keeps_previous_archive(self):
+        self.backup_selected()
+        previous = self.zip.read_bytes()
+        archive_write = zipfile.ZipFile.write
+
+        def fail_middle(archive, path, arc):
+            if arc.endswith('/keep.json'):
+                raise PermissionError('synthetic file lock')
+            return archive_write(archive, path, arc)
+
+        with patch.object(zipfile.ZipFile, "write", fail_middle):
+            with self.assertRaises(PermissionError):
+                self.backup_selected()
+        self.assertEqual(self.zip.read_bytes(), previous)
+        self.assertEqual(list(self.zip.parent.iterdir()), [self.zip])
+        with zipfile.ZipFile(self.zip) as archive:
+            self.assertIsNone(archive.testzip())
+
+    def test_backups_stored_in_workspace_are_not_archived_again(self):
+        engine = self.engine("source", "source-ws", "source-ws/one")
+        folder = Path(engine.get_default_backup_folder())
+        folder.mkdir()
+        (folder / "retained.zip").write_bytes(b"prior backup")
+        source_rollback = self.directory / "source" / "workbuddy.db.bak.0001"
+        source_rollback.write_bytes(b"prior DB rollback")
+        engine.backup(self.zip, selected_ids=["keep"])
+        with zipfile.ZipFile(self.zip) as archive:
+            self.assertFalse(any("retained.zip" in name or ".bak." in name for name in archive.namelist()))
+
+    def test_empty_target_restores_selected_indexes_and_bodies(self):
+        self.backup_selected()
+        self.assertTrue(self.target.restore(self.zip))
+        self.assertEqual(sql(self.target_db, "SELECT id,user_id,cwd FROM sessions"),
+                         [("keep", "old", str(self.directory / "target-ws" / "one"))])
+        self.assertEqual(sql(self.target_db, "SELECT id FROM automations"), [("source-job",)])
+        self.assertTrue((self.directory / "target/sessions/keep.json").is_file())
+        self.assertFalse((self.directory / "target/sessions/omit.json").exists())
+        self.assertTrue((self.directory / "target-ws/one/file.txt").is_file())
+        self.assertFalse((self.directory / "target-ws/two").exists())
+
+    def test_populated_target_keeps_other_accounts_and_paths(self):
+        self.backup_selected()
+        original_path = str(self.directory / "source-ws" / "unrelated")
+        create_db(self.target_db, [("local", "current", "keep", "local"),
+                                   ("foreign", "other", "preserve", original_path)])
+        sql(self.target_db, "INSERT INTO automations VALUES (?,?)", ("other-job", "other"))
+        self.assertTrue(self.target.restore(self.zip, selected_ids=["keep"], selected_ws=[]))
+        self.assertEqual(sql(self.target_db, "SELECT id,user_id,cwd FROM sessions ORDER BY id"),
+                         [("foreign", "other", original_path),
+                          ("keep", "current", str(self.directory / "target-ws" / "one")),
+                          ("local", "current", "local")])
+        self.assertEqual(sql(self.target_db, "SELECT id,owner_user_id FROM automations ORDER BY id"),
+                         [("other-job", "other"), ("source-job", "current")])
+        self.assertFalse((self.directory / "target-ws" / "one").exists())
+        rollback, = self.target_db.parent.glob("workbuddy.db.bak.*")
+        self.assertEqual(sql(rollback, "SELECT count(*) FROM sessions"), [(2,)])
+
+    def test_incompatible_target_rolls_back_database_and_does_not_copy_files(self):
+        sql(self.db, "UPDATE sessions SET title='blocked' WHERE id='keep'")
+        self.backup_selected()
+        create_db(self.target_db, [("local", "current", "valid", "local")], forbidden_title="blocked")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.target.restore(self.zip)
+        self.assertEqual(sql(self.target_db, "SELECT id FROM sessions"), [("local",)])
+        self.assertEqual(sql(self.target_db, "SELECT id FROM automations"), [])
+        self.assertFalse((self.directory / "target/sessions/keep.json").exists())
+        self.assertFalse((self.directory / "target-ws/one").exists())
+
+    def test_file_failure_reports_partial_restore_and_keeps_rollback_snapshot(self):
+        self.backup_selected()
+        create_db(self.target_db, [("local", "current", "valid", "local")])
+        with patch.object(self.target, "_copy_file", side_effect=OSError("synthetic output unavailable")):
+            with self.assertRaisesRegex(RuntimeError, "部分数据可能已写入.*恢复前数据库快照"):
+                self.target.restore(self.zip)
+        self.assertEqual(sql(self.target_db, "SELECT id FROM sessions ORDER BY id"), [("keep",), ("local",)])
+        snapshot, = self.target_db.parent.glob("workbuddy.db.bak.*")
+        self.assertEqual(sql(snapshot, "SELECT id FROM sessions"), [("local",)])
+        self.assertTrue(self.zip.is_file())
+        self.assertFalse((self.directory / "target/sessions/keep.json").exists())
+
+    def test_empty_legacy_workspace_root_does_not_change_message_text(self):
+        body = self.directory / "source/sessions/keep.json"
+        path = str(self.directory / "source" / "attachment.txt")
+        body.write_text(json.dumps({"message": path, "metadata": {"filePath": path}}), encoding="utf-8")
+        self.backup_selected()
+        legacy_zip = self.zip.with_name("legacy.zip")
+        with zipfile.ZipFile(self.zip) as archive, zipfile.ZipFile(legacy_zip, "w") as legacy:
+            for name in archive.namelist():
+                data = archive.read(name)
+                if name == "backup_manifest.json":
+                    manifest = json.loads(data)
+                    manifest.pop("selection_version")
+                    manifest["source_workspaces_root"] = ""
+                    data = json.dumps(manifest).encode()
+                legacy.writestr(name, data)
+        self.target.restore(legacy_zip)
+        restored = json.loads((self.directory / "target/sessions/keep.json").read_text(encoding="utf-8"))
+        self.assertEqual(restored["message"], path)
+        self.assertEqual(restored["metadata"]["filePath"], str(self.directory / "target/attachment.txt"))
+
+    def test_recycle_failure_preserves_original_zip(self):
+        class NoTrash:
+            def __init__(self, filename):
+                self.filename = filename
+
+            def moveToTrash(self):
+                return False
+
+            def errorString(self):
+                return "synthetic unsupported trash"
+
+        self.backup_selected()
+        with patch("PyQt6.QtCore.QFile", NoTrash):
+            self.assertEqual(app.TransparentMacWindow._move_to_recycle_bin(self.zip),
+                             (False, "synthetic unsupported trash"))
+        self.assertTrue(self.zip.is_file())
 
 
 if __name__ == "__main__":
-    r1 = run_case("A", build_target_with_other_uid)
-
-    def empty_target(tmp):
-        d = os.path.join(tmp, "dstB_wb")
-        os.makedirs(d, exist_ok=True)
-        return d
-
-    r2 = run_case("B", empty_target)
-    print("\n=== 总结:", "两个场景全部通过 ✅" if (r1 and r2) else "存在失败 ❌")
-    sys.exit(0 if (r1 and r2) else 1)
+    unittest.main(verbosity=2)
