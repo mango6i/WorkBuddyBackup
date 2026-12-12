@@ -13,7 +13,7 @@ from PyQt6.QtWidgets import QApplication
 from PIL import Image
 
 SIZES = [16, 24, 32, 48, 64, 128, 256]
-OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "WorkBuddyBackup.ico")
+OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "WorkBuddyBackup.ico")
 
 
 def render(size: int) -> Image.Image:
