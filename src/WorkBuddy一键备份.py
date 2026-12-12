@@ -6,6 +6,7 @@ import random
 import json
 import os
 import shutil
+import filecmp
 import zipfile
 import sqlite3
 import tempfile
@@ -752,33 +753,31 @@ class BackupEngine:
                             add('ws', source, arc)
         return items
 
+    @staticmethod
+    def _open_readonly(path):
+        return sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=3)
+
+    @staticmethod
+    def _account_ids(conn, schema="main", *, selection=False):
+        owners = set()
+        tables = (("sessions", "user_id"),) if selection else (
+            ("sessions", "user_id"), ("automations", "owner_user_id"))
+        for table, column in tables:
+            columns = {row[1] for row in conn.execute(f"PRAGMA {schema}.table_info({table})")}
+            if column not in columns:
+                continue
+            where = f"{column} IS NOT NULL AND CAST({column} AS TEXT) != ''"
+            if selection:
+                where += " AND CAST(id AS TEXT) IN (SELECT id FROM wb_selected_sessions)"
+            owners.update(row[0] for row in conn.execute(
+                f"SELECT DISTINCT CAST({column} AS TEXT) FROM {schema}.{table} WHERE {where} LIMIT 2"))
+        return owners
+
     def _current_user_id(self, db_path):
-        """读取数据库里当前登录账号的 user_id（WorkBuddy 界面按此字段过滤显示）。"""
-        try:
-            if not os.path.exists(db_path):
-                return ''
-            conn = sqlite3.connect(db_path)
-            cur = conn.cursor()
-            uid = ''
-            try:
-                row = cur.execute(
-                    "SELECT user_id FROM sessions "
-                    "WHERE user_id IS NOT NULL AND user_id != '' LIMIT 1").fetchone()
-                if row and row[0]:
-                    uid = str(row[0])
-                else:
-                    row = cur.execute(
-                        "SELECT owner_user_id FROM automations "
-                        "WHERE owner_user_id IS NOT NULL AND owner_user_id != '' LIMIT 1").fetchone()
-                    if row and row[0]:
-                        uid = str(row[0])
-            except sqlite3.Error:
-                pass
-            conn.close()
-            return uid
-        except Exception as e:
-            LOG.warning(f"读取账号 user_id 失败: {e}")
-            return ''
+        # 仅保留旧版备份清单字段；恢复不信任清单或用此字段猜测账号。
+        with closing(self._open_readonly(db_path)) as conn:
+            owners = self._account_ids(conn)
+            return next(iter(owners)) if len(owners) == 1 else ""
 
     @staticmethod
     def _snapshot_db(source, target):
@@ -841,7 +840,7 @@ class BackupEngine:
             progress.emit("progress", total, total)
         return total, 0, total
 
-    def restore(self, zip_path, progress=None, selected_ids=None, selected_ws=None):
+    def restore(self, zip_path, progress=None, selected_ids=None, selected_ws=None, *, full_restore=False):
         current_user = os.environ.get("USERNAME") or os.environ.get("USER") or "unknown"
         temp_dir = tempfile.mkdtemp(prefix="wb_restore_")
         try:
@@ -849,12 +848,12 @@ class BackupEngine:
                 zf.extractall(temp_dir)
             manifest_path = os.path.join(temp_dir, 'backup_manifest.json')
             old_user, old_wb, old_ws = current_user, self.wb_dir, self.ws_root
-            source_uid = ""
             if os.path.exists(manifest_path):
                 with open(manifest_path, 'r', encoding='utf-8') as f:
                     manifest = json.load(f)
+                if not isinstance(manifest, dict):
+                    raise ValueError("备份清单格式无效。")
                 old_user = manifest.get("source_user", current_user)
-                source_uid = manifest.get("source_user_id", "") or ""
                 old_wb = manifest.get("source_wb_dir", self.wb_dir)
                 old_ws = manifest.get("source_workspaces_root", self.ws_root)
                 exact_selection = manifest.get("selection_version") == 2
@@ -869,44 +868,94 @@ class BackupEngine:
 
             selected_ids = self._selection_names(selected_ids)
             selected_ws = self._selection_names(selected_ws)
-            os.makedirs(self.wb_dir, exist_ok=True)
+            scoped = selected_ids is not None or selected_ws is not None
+            if scoped:
+                if full_restore:
+                    raise ValueError("备份或调用参数限定了恢复范围，不能改为整库恢复。")
+                # 某一项明确选中时，省略另一项不能扩大成「全选」。
+                selected_ids = selected_ids or []
+                selected_ws = selected_ws or []
+                if not selected_ids and not selected_ws:
+                    raise ValueError("没有选中对话或工作空间，未恢复数据。")
+            elif not full_restore:
+                raise ValueError("未明确选中恢复范围；请勾选对话或工作空间后重试。")
 
-            # 路径修复只修改待导入的副本，从不重写目标设备已有的数据。
             source_wb = os.path.join(temp_dir, '.workbuddy')
-            self._fix_paths(source_wb, self.ws_root, old_user, current_user, old_wb, old_ws, progress)
-
-            # 1) 合并对话索引（仅选中对话）
             src_db = os.path.join(source_wb, 'workbuddy.db')
             dst_db = os.path.join(self.wb_dir, 'workbuddy.db')
-            target_uid = self._current_user_id(dst_db) or source_uid
+            src_sessions = Path(source_wb) / 'sessions'
+            dst_sessions_dir = Path(self.wb_dir) / 'sessions'
+            if selected_ids:
+                if not os.path.isfile(src_db):
+                    raise ValueError("备份缺少 WorkBuddy 对话索引，未恢复任何数据。")
+                missing = [sid for sid in selected_ids if not (src_sessions / f"{sid}.json").is_file()
+                           or (src_sessions / f"{sid}.json").stat().st_size == 0]
+                if missing:
+                    raise ValueError(f"所选对话有 {len(missing)} 条缺少本工具支持的独立 JSON 正文。"
+                                     "未恢复任何数据，请检查原备份或取消勾选这些对话。")
+                for sid in selected_ids:
+                    try:
+                        with (src_sessions / f"{sid}.json").open(encoding="utf-8-sig") as body:
+                            json.load(body)
+                    except (OSError, ValueError, RecursionError) as error:
+                        raise ValueError("所选对话含有无法读取的独立 JSON 正文；未恢复任何数据。") from error
+                if not os.path.isfile(dst_db):
+                    raise ValueError("目标尚无 WorkBuddy 数据库。请先启动并登录同一账号，完全关闭 WorkBuddy 后再恢复所选对话。")
+
+            if not scoped:
+                if os.path.exists(dst_db):
+                    raise ValueError("整库恢复只支持目标没有 WorkBuddy 数据库的情况；已有数据库时请使用所选对话恢复。")
+                if not os.path.isfile(src_db):
+                    raise ValueError("备份缺少 WorkBuddy 数据库，未执行整库恢复。")
+
+            # 仅修改暂存的备份副本，从不重写目标设备已有的数据。
+            self._fix_paths(source_wb, self.ws_root, old_user, current_user, old_wb, old_ws, progress)
+            copy_ids = []
+            if selected_ids:
+                if os.path.lexists(dst_sessions_dir) and self._is_link(dst_sessions_dir):
+                    raise ValueError("目标对话目录是链接；为避免写入其他位置，未恢复数据。")
+                for sid in selected_ids:
+                    source = src_sessions / f"{sid}.json"
+                    target = dst_sessions_dir / f"{sid}.json"
+                    if not os.path.lexists(target):
+                        copy_ids.append(sid)
+                    elif (self._is_link(target) or not target.is_file()
+                          or not filecmp.cmp(source, target, shallow=False)):
+                        raise ValueError("所选对话与本机已有同 ID 正文冲突，未覆盖任何文件。")
+
             rollback = None
-            if os.path.exists(src_db):
+            if selected_ids:
                 if progress:
-                    progress.emit("log", "正在合并对话索引 workbuddy.db ...")
-                rollback = self._merge_sessions_db(src_db, dst_db, selected_ids, progress, target_uid)
-            else:
-                if progress:
-                    progress.emit("log", "[警告] 备份包内未找到 workbuddy.db，跳过对话索引合并")
+                    progress.emit("log", "按所选对话合并索引；不会写入自动化、设置或空间登记。")
+                rollback = self._merge_selected_sessions_db(src_db, dst_db, selected_ids, progress)
+            elif not scoped:
+                with closing(self._open_readonly(src_db)) as conn:
+                    if len(self._account_ids(conn)) > 1:
+                        raise ValueError("备份包含多个账号，无法安全整库恢复。")
+                if dst_sessions_dir.exists() and any(dst_sessions_dir.iterdir()):
+                    raise ValueError("目标已有对话正文；为避免覆盖，请改用空目标或按所选对话恢复。")
+                if (Path(temp_dir, "workspaces").exists() and Path(self.ws_root).exists()
+                        and any(Path(self.ws_root).iterdir())):
+                    raise ValueError("目标已有工作空间，未执行整库恢复。")
+                os.makedirs(self.wb_dir, exist_ok=True)
+                with tempfile.TemporaryDirectory(prefix=".wb_restore_db_", dir=self.wb_dir) as stage:
+                    fresh = os.path.join(stage, "restored.db")
+                    self._snapshot_db(src_db, fresh)
+                    self._publish_new_file(fresh, dst_db)
 
             try:
                 # 2) 复制选中对话正文
-                src_sessions = os.path.join(temp_dir, '.workbuddy', 'sessions')
-                if os.path.isdir(src_sessions) and selected_ids is not None:
+                if copy_ids:
                     if progress:
-                        progress.emit("log", f"正在恢复 {len(selected_ids)} 个对话内容...")
-                    if selected_ids:
-                        dst_sessions = os.path.join(self.wb_dir, 'sessions')
-                        if os.path.exists(dst_sessions) and self._is_link(dst_sessions):
-                            raise OSError("目标对话目录是链接；为避免写入其他位置，已停止。")
-                        os.makedirs(dst_sessions, exist_ok=True)
-                        for sid in selected_ids:
-                            source = os.path.join(src_sessions, f"{sid}.json")
-                            if os.path.exists(source):
-                                self._copy_file(source, os.path.join(dst_sessions, f"{sid}.json"))
-                elif os.path.isdir(src_sessions):
+                        progress.emit("log", f"正在恢复 {len(copy_ids)} 个对话内容...")
+                    dst_sessions_dir.mkdir(parents=True, exist_ok=True)
+                    for sid in copy_ids:
+                        self._copy_file(src_sessions / f"{sid}.json", dst_sessions_dir / f"{sid}.json",
+                                        allow_replace=False)
+                elif not scoped and src_sessions.is_dir():
                     if progress:
                         progress.emit("log", "正在恢复全部对话内容...")
-                    self._copytree_merge(src_sessions, os.path.join(self.wb_dir, 'sessions'))
+                    self._copytree_merge(src_sessions, dst_sessions_dir)
 
                 # 3) 恢复选中项目空间
                 src_ws = os.path.join(temp_dir, 'workspaces')
@@ -956,74 +1005,84 @@ class BackupEngine:
             conn.execute("CREATE TEMP TABLE wb_selected_sessions (id TEXT PRIMARY KEY)")
             conn.executemany("INSERT INTO wb_selected_sessions VALUES (?)", ((sid,) for sid in selected_ids))
 
-    def _merge_sessions_db(self, src_db, dst_db, selected_ids, progress=None, target_user_id=""):
-        """以事务写入恢复项；现有记录不会被批量改写账号。"""
-        owner_columns = {"sessions": "user_id", "automations": "owner_user_id"}
+    def _merge_selected_sessions_db(self, src_db, dst_db, selected_ids, progress=None):
+        """仅导入所选对话的索引；相同记录不改，不同则整次停止。"""
         quote = self._quote_identifier
-        if not os.path.exists(dst_db):
-            with tempfile.TemporaryDirectory(prefix=".wb_restore_db_", dir=os.path.dirname(dst_db)) as stage:
-                fresh = os.path.join(stage, "restored.db")
-                self._snapshot_db(src_db, fresh)
-                with closing(sqlite3.connect(fresh)) as conn, conn:
-                    self._selected_sessions_table(conn, selected_ids)
-                    if selected_ids is not None:
-                        conn.execute("DELETE FROM sessions WHERE id IS NULL OR CAST(id AS TEXT) NOT IN "
-                                     "(SELECT id FROM wb_selected_sessions)")
-                    for table, owner in owner_columns.items():
-                        cols = [row[1] for row in conn.execute(f"PRAGMA table_info({quote(table)})")]
-                        if target_user_id and owner in cols:
-                            conn.execute(f"UPDATE {quote(table)} SET {quote(owner)} = ?", (target_user_id,))
-                os.replace(fresh, dst_db)
-            if progress:
-                progress.emit("log", "已按所选对话写入新数据库。")
-            return
-
-        bak = f"{dst_db}.bak.{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"
-        with tempfile.TemporaryDirectory(prefix=".wb_restore_db_", dir=os.path.dirname(dst_db)) as stage:
-            rollback = os.path.join(stage, "previous.db")
-            self._snapshot_db(dst_db, rollback)
-            os.replace(rollback, bak)
-        if progress:
-            progress.emit("log", f"已备份当前数据表 -> {os.path.basename(bak)}")
-
-        with closing(sqlite3.connect(dst_db)) as conn, conn:
+        with closing(sqlite3.connect(dst_db, timeout=3)) as conn, conn:
             conn.execute("ATTACH DATABASE ? AS src", (src_db,))
+            conn.execute("BEGIN IMMEDIATE")
             self._selected_sessions_table(conn, selected_ids)
-            tables = [row[0] for row in conn.execute(
-                "SELECT name FROM src.sqlite_master WHERE type='table' "
-                "AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%drizzle%'")]
-            if selected_ids and "sessions" not in tables:
-                raise sqlite3.DatabaseError("备份数据库没有对话索引表。")
-            for table in tables:
-                name = quote(table)
-                src_cols = [row[1] for row in conn.execute(f"PRAGMA src.table_info({name})")]
-                dst_cols = {row[1] for row in conn.execute(f"PRAGMA main.table_info({name})")}
-                cols = [col for col in src_cols if col in dst_cols]
-                if table == 'sessions' and "id" not in cols:
-                    raise sqlite3.DatabaseError("源或目标数据库的对话索引格式不兼容。")
-                if not cols:
-                    if progress:
-                        progress.emit("log", f"[提示] 目标数据库没有可合并的表：{table}")
-                    continue
-                owner = owner_columns.get(table)
-                import_cols = [quote(col) for col in cols]
-                select_cols = ["?" if owner == col and target_user_id else quote(col) for col in cols]
-                parameters = (target_user_id,) if owner in cols and target_user_id else ()
-                where = ""
-                if table == 'sessions' and selected_ids is not None:
-                    where = " WHERE CAST(id AS TEXT) IN (SELECT id FROM wb_selected_sessions)"
-                cur = conn.execute(f"INSERT OR REPLACE INTO main.{name} ({', '.join(import_cols)}) "
-                                   f"SELECT {', '.join(select_cols)} FROM src.{name}{where}", parameters)
-                if progress:
-                    progress.emit("log", f"  合并 {table}：{cur.rowcount} 行")
+            src_cols = [row[1] for row in conn.execute("PRAGMA src.table_info(sessions)")]
+            dst_cols = {row[1] for row in conn.execute("PRAGMA main.table_info(sessions)")}
+            cols = [col for col in src_cols if col in dst_cols]
+            if "id" not in cols or ("user_id" in src_cols) != ("user_id" in dst_cols):
+                raise sqlite3.DatabaseError("源或目标数据库的对话索引格式不兼容。")
+            owners = self._account_ids(conn)
+            source_owners = self._account_ids(conn, "src", selection=True)
+            if len(owners) > 1:
+                raise ValueError("目标数据库存在多个账号，无法确认恢复账号；未写入数据。")
+            if len(source_owners) > 1:
+                raise ValueError("所选对话属于多个账号，无法恢复；未写入数据。")
+            if owners and (source_owners != owners or conn.execute(
+                "SELECT 1 FROM src.sessions WHERE CAST(id AS TEXT) IN (SELECT id FROM wb_selected_sessions) "
+                "AND (user_id IS NULL OR CAST(user_id AS TEXT) = '') LIMIT 1"
+            ).fetchone()):
+                raise ValueError("无法确认备份与目标使用同一账号；本工具不会转移对话归属。")
+            installed = conn.execute(
+                "SELECT COUNT(DISTINCT CAST(id AS TEXT)) FROM src.sessions "
+                "WHERE CAST(id AS TEXT) IN (SELECT id FROM wb_selected_sessions)").fetchone()[0]
+            if installed != len(selected_ids):
+                raise ValueError("所选对话在备份索引中缺失；未写入数据。")
+            relation = "CAST(local.id AS TEXT) = CAST(archived.id AS TEXT)"
+            differences = " OR ".join(f"local.{quote(col)} IS NOT archived.{quote(col)}" for col in cols)
+            conflict = conn.execute(
+                "SELECT 1 FROM src.sessions AS archived JOIN main.sessions AS local ON " + relation +
+                " WHERE CAST(archived.id AS TEXT) IN (SELECT id FROM wb_selected_sessions) "
+                f"AND ({differences}) LIMIT 1").fetchone()
+            if conflict:
+                raise ValueError("所选对话与本机已有同 ID 数据库记录冲突，未覆盖原记录。")
+            missing_where = (
+                "WHERE CAST(archived.id AS TEXT) IN (SELECT id FROM wb_selected_sessions) "
+                "AND NOT EXISTS (SELECT 1 FROM main.sessions AS local WHERE " + relation + ")")
+            if not conn.execute(
+                    "SELECT 1 FROM src.sessions AS archived " + missing_where + " LIMIT 1").fetchone():
+                return None
+            if conn.execute("SELECT 1 FROM main.sqlite_master WHERE type='trigger' "
+                            "AND lower(tbl_name)='sessions' LIMIT 1").fetchone():
+                raise ValueError("目标会话表存在未验证的自动操作；为避免改动其他数据，未执行恢复。")
+            bak = f"{dst_db}.bak.{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"
+            with tempfile.TemporaryDirectory(prefix=".wb_restore_db_", dir=os.path.dirname(dst_db)) as stage:
+                rollback = os.path.join(stage, "previous.db")
+                self._snapshot_db(dst_db, rollback)
+                os.replace(rollback, bak)
+            if progress:
+                progress.emit("log", f"已备份当前数据表 -> {os.path.basename(bak)}")
+            columns = ", ".join(quote(col) for col in cols)
+            cur = conn.execute(f"INSERT INTO main.sessions ({columns}) SELECT {columns} "
+                               "FROM src.sessions AS archived " + missing_where)
+            if progress:
+                progress.emit("log", f"合并所选对话索引：{cur.rowcount} 行")
         return bak
 
     @staticmethod
-    def _copy_file(src, dst):
+    def _publish_new_file(src, dst):
+        """将同卷暂存文件发布到新路径；目标已出现或不支持硬链接时不覆盖。"""
+        try:
+            os.link(src, dst)
+        except FileExistsError as error:
+            raise FileExistsError("恢复期间出现新的同名目标文件，未覆盖原文件。") from error
+        except OSError as error:
+            raise OSError("目标卷无法原子写入新文件且保留同名文件；未尝试覆盖。") from error
+
+    @classmethod
+    def _copy_file(cls, src, dst, *, allow_replace=True):
         with tempfile.TemporaryDirectory(prefix=".wb_restore_file_", dir=os.path.dirname(dst)) as stage:
             temporary = os.path.join(stage, "restored")
             shutil.copy2(src, temporary)
-            os.replace(temporary, dst)
+            if allow_replace:
+                os.replace(temporary, dst)
+            else:
+                cls._publish_new_file(temporary, dst)
 
     def _copytree_merge(self, src, dst):
         for root, dirs, files in os.walk(src, onerror=self._walk_error):
@@ -1083,9 +1142,11 @@ class BackupEngine:
         if sessions_dir.is_dir():
             for file in sessions_dir.glob('*.json'):
                 try:
-                    data = json.loads(file.read_text(encoding='utf-8'))
-                    # 快照中暂存的副本失败不会覆盖目标文件。
-                    file.write_text(json.dumps(update_fields(data), ensure_ascii=False), encoding='utf-8')
+                    text = file.read_text(encoding='utf-8-sig')
+                    original = json.dumps(json.loads(text), ensure_ascii=False)
+                    updated = json.dumps(update_fields(json.loads(text)), ensure_ascii=False)
+                    if updated != original:
+                        file.write_text(updated, encoding='utf-8')
                 except (ValueError, OSError) as e:
                     LOG.warning(f"修复 sessions/{file.name} 路径失败: {e}")
 
@@ -3692,8 +3753,8 @@ class TransparentMacWindow(QMainWindow):
         ws = self._ws_names_for(self.tree_restore)
         tip = f"将从备份包恢复 {len(ids)} 个对话"
         if ws:
-            tip += f" 及关联的 {len(ws)} 个项目空间"
-        tip += "。\n\n当前数据表会自动备份为 .bak 文件，恢复后请重启 WorkBuddy。\n\n是否继续？"
+            tip += f" 及关联的 {len(ws)} 个项目空间。所选项目内同一路径的文件会被替换"
+        tip += "。\n\n写入新的对话索引前会保存 .bak 数据库快照。恢复后请重启 WorkBuddy。\n\n是否继续？"
         if not AppDialog.ask_question(self, "确认恢复", tip, ok_text="开始恢复", cancel_text="取消"):
             return
         self.progress_restore.setValue(0)

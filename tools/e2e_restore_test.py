@@ -136,38 +136,144 @@ class BackupRestoreTests(unittest.TestCase):
         with zipfile.ZipFile(self.zip) as archive:
             self.assertFalse(any("retained.zip" in name or ".bak." in name for name in archive.namelist()))
 
-    def test_empty_target_restores_selected_indexes_and_bodies(self):
+    def test_fresh_scoped_target_must_be_initialized_no_db_seed(self):
         self.backup_selected()
-        self.assertTrue(self.target.restore(self.zip))
-        self.assertEqual(sql(self.target_db, "SELECT id,user_id,cwd FROM sessions"),
-                         [("keep", "old", str(self.directory / "target-ws" / "one"))])
+        with self.assertRaisesRegex(ValueError, "先启动并登录同一账号"):
+            self.target.restore(self.zip)
+        self.assertFalse(self.target_db.exists())
+        self.assertFalse((self.directory / "target/sessions/keep.json").exists())
+        self.assertFalse((self.directory / "target-ws/one").exists())
+
+    def test_full_archive_can_restore_into_fresh_target_only(self):
+        self.source.backup(self.zip)
+        with self.assertRaisesRegex(ValueError, "未明确选中恢复范围"):
+            self.target.restore(self.zip)
+        self.assertTrue(self.target.restore(self.zip, full_restore=True))
+        self.assertEqual(sql(self.target_db, "SELECT id,user_id,cwd FROM sessions ORDER BY id"),
+                         [("keep", "old", str(self.directory / "target-ws" / "one")),
+                          ("omit", "old", str(self.directory / "target-ws" / "two"))])
         self.assertEqual(sql(self.target_db, "SELECT id FROM automations"), [("source-job",)])
         self.assertTrue((self.directory / "target/sessions/keep.json").is_file())
-        self.assertFalse((self.directory / "target/sessions/omit.json").exists())
+        self.assertTrue((self.directory / "target/sessions/omit.json").exists())
         self.assertTrue((self.directory / "target-ws/one/file.txt").is_file())
-        self.assertFalse((self.directory / "target-ws/two").exists())
+        self.assertTrue((self.directory / "target-ws/two").exists())
+        before = self.target_db.read_bytes()
+        with self.assertRaisesRegex(ValueError, "整库恢复只支持目标没有"):
+            self.target.restore(self.zip, full_restore=True)
+        self.assertEqual(self.target_db.read_bytes(), before)
 
-    def test_populated_target_keeps_other_accounts_and_paths(self):
+    def test_same_account_scoped_restore_does_not_modify_unrelated_tables_or_rows(self):
+        sql(self.db, "CREATE TABLE settings (id TEXT PRIMARY KEY, value TEXT)")
+        sql(self.db, "INSERT INTO settings VALUES ('prefs','archived')")
         self.backup_selected()
-        original_path = str(self.directory / "source-ws" / "unrelated")
-        create_db(self.target_db, [("local", "current", "keep", "local"),
-                                   ("foreign", "other", "preserve", original_path)])
-        sql(self.target_db, "INSERT INTO automations VALUES (?,?)", ("other-job", "other"))
+        kept_path = str(self.directory / "source-ws" / "unrelated")
+        create_db(self.target_db, [("local", "old", "local", "local"),
+                                   ("unrelated", "old", "preserve", kept_path)])
+        sql(self.target_db, "ALTER TABLE automations ADD COLUMN action TEXT")
+        sql(self.target_db, "INSERT INTO automations VALUES (?,?,?)", ("source-job", "old", "do not overwrite"))
+        sql(self.target_db, "INSERT INTO workspaces VALUES (?)", (kept_path,))
+        sql(self.target_db, "CREATE TABLE settings (id TEXT PRIMARY KEY, value TEXT)")
+        sql(self.target_db, "INSERT INTO settings VALUES ('prefs','local')")
         self.assertTrue(self.target.restore(self.zip, selected_ids=["keep"], selected_ws=[]))
         self.assertEqual(sql(self.target_db, "SELECT id,user_id,cwd FROM sessions ORDER BY id"),
-                         [("foreign", "other", original_path),
-                          ("keep", "current", str(self.directory / "target-ws" / "one")),
-                          ("local", "current", "local")])
-        self.assertEqual(sql(self.target_db, "SELECT id,owner_user_id FROM automations ORDER BY id"),
-                         [("other-job", "other"), ("source-job", "current")])
+                         [("keep", "old", str(self.directory / "target-ws" / "one")),
+                          ("local", "old", "local"), ("unrelated", "old", kept_path)])
+        self.assertEqual(sql(self.target_db, "SELECT * FROM automations"),
+                         [("source-job", "old", "do not overwrite")])
+        self.assertEqual(sql(self.target_db, "SELECT * FROM workspaces"), [(kept_path,)])
+        self.assertEqual(sql(self.target_db, "SELECT * FROM settings"), [("prefs", "local")])
         self.assertFalse((self.directory / "target-ws" / "one").exists())
         rollback, = self.target_db.parent.glob("workbuddy.db.bak.*")
         self.assertEqual(sql(rollback, "SELECT count(*) FROM sessions"), [(2,)])
 
+    def assert_preflight_kept_target(self, before, *, expected_body=None):
+        self.assertEqual(self.target_db.read_bytes(), before)
+        self.assertEqual(list(self.target_db.parent.glob("workbuddy.db.bak.*")), [])
+        body = self.directory / "target/sessions/keep.json"
+        if expected_body is None:
+            self.assertFalse(body.exists())
+        else:
+            self.assertEqual(body.read_bytes(), expected_body)
+        self.assertFalse((self.directory / "target-ws/one").exists())
+
+    def test_account_mismatch_does_not_change_target(self):
+        self.backup_selected()
+        create_db(self.target_db, [("local", "other", "keep", "local")])
+        before = self.target_db.read_bytes()
+        with self.assertRaisesRegex(ValueError, "不会转移对话归属"):
+            self.target.restore(self.zip)
+        self.assert_preflight_kept_target(before)
+
+    def test_multiple_target_accounts_not_guessed(self):
+        self.backup_selected()
+        create_db(self.target_db, [("local", "old", "keep", "local")])
+        sql(self.target_db, "INSERT INTO automations VALUES ('other-job','other')")
+        before = self.target_db.read_bytes()
+        with self.assertRaisesRegex(ValueError, "目标数据库存在多个账号"):
+            self.target.restore(self.zip)
+        self.assert_preflight_kept_target(before)
+
+    def test_mixed_selected_source_accounts_not_imported(self):
+        sql(self.db, "UPDATE sessions SET user_id='other' WHERE id='omit'")
+        self.source.backup(self.zip, selected_ids=["keep", "omit"], selected_ws=[])
+        create_db(self.target_db, [])
+        before = self.target_db.read_bytes()
+        with self.assertRaisesRegex(ValueError, "所选对话属于多个账号"):
+            self.target.restore(self.zip)
+        self.assert_preflight_kept_target(before)
+
+    def test_missing_selected_body_does_not_write(self):
+        (self.directory / "source/sessions/keep.json").unlink()
+        self.backup_selected()
+        create_db(self.target_db, [("local", "old", "keep", "local")])
+        before = self.target_db.read_bytes()
+        with self.assertRaisesRegex(ValueError, "缺少本工具支持的独立 JSON 正文"):
+            self.target.restore(self.zip)
+        self.assert_preflight_kept_target(before)
+
+    def test_malformed_selected_body_does_not_write(self):
+        (self.directory / "source/sessions/keep.json").write_text("{invalid syntactic JSON", encoding="utf-8")
+        self.backup_selected()
+        create_db(self.target_db, [("local", "old", "keep", "local")])
+        before = self.target_db.read_bytes()
+        with self.assertRaisesRegex(ValueError, "无法读取的独立 JSON 正文"):
+            self.target.restore(self.zip)
+        self.assert_preflight_kept_target(before)
+
+    def test_same_id_row_conflict_does_not_write(self):
+        self.backup_selected()
+        create_db(self.target_db, [("keep", "old", "different newer title", "local")])
+        before = self.target_db.read_bytes()
+        with self.assertRaisesRegex(ValueError, "同 ID 数据库记录冲突"):
+            self.target.restore(self.zip)
+        self.assert_preflight_kept_target(before)
+
+    def test_same_id_body_conflict_does_not_write(self):
+        self.backup_selected()
+        path = str(self.directory / "target-ws/one")
+        create_db(self.target_db, [("keep", "old", "selected", path)])
+        previous = b'{"message":"existing newer body"}'
+        (self.directory / "target/sessions/keep.json").write_bytes(previous)
+        before = self.target_db.read_bytes()
+        with self.assertRaisesRegex(ValueError, "同 ID 正文冲突"):
+            self.target.restore(self.zip)
+        self.assert_preflight_kept_target(before, expected_body=previous)
+
+    def test_same_id_identical_record_and_body_not_replaced(self):
+        self.backup_selected()
+        create_db(self.target_db, [("keep", "old", "selected", str(self.directory / "target-ws/one"))])
+        previous = (self.directory / "source/sessions/keep.json").read_bytes()
+        (self.directory / "target/sessions/keep.json").write_bytes(previous)
+        before = self.target_db.read_bytes()
+        with patch.object(self.target, "_copy_file") as copy:
+            self.target.restore(self.zip, selected_ids=["keep"], selected_ws=[])
+        copy.assert_not_called()
+        self.assert_preflight_kept_target(before, expected_body=previous)
+
     def test_incompatible_target_rolls_back_database_and_does_not_copy_files(self):
         sql(self.db, "UPDATE sessions SET title='blocked' WHERE id='keep'")
         self.backup_selected()
-        create_db(self.target_db, [("local", "current", "valid", "local")], forbidden_title="blocked")
+        create_db(self.target_db, [("local", "old", "valid", "local")], forbidden_title="blocked")
         with self.assertRaises(sqlite3.IntegrityError):
             self.target.restore(self.zip)
         self.assertEqual(sql(self.target_db, "SELECT id FROM sessions"), [("local",)])
@@ -177,7 +283,7 @@ class BackupRestoreTests(unittest.TestCase):
 
     def test_file_failure_reports_partial_restore_and_keeps_rollback_snapshot(self):
         self.backup_selected()
-        create_db(self.target_db, [("local", "current", "valid", "local")])
+        create_db(self.target_db, [("local", "old", "valid", "local")])
         with patch.object(self.target, "_copy_file", side_effect=OSError("synthetic output unavailable")):
             with self.assertRaisesRegex(RuntimeError, "部分数据可能已写入.*恢复前数据库快照"):
                 self.target.restore(self.zip)
@@ -186,6 +292,36 @@ class BackupRestoreTests(unittest.TestCase):
         self.assertEqual(sql(snapshot, "SELECT id FROM sessions"), [("local",)])
         self.assertTrue(self.zip.is_file())
         self.assertFalse((self.directory / "target/sessions/keep.json").exists())
+
+    def test_body_appearing_after_db_preflight_is_not_overwritten(self):
+        self.backup_selected()
+        create_db(self.target_db, [("local", "old", "valid", "local")])
+        destination = self.directory / "target/sessions/keep.json"
+        previous = b'{"message":"body created after preflight"}'
+        copy = self.target._copy_file
+
+        def interleave(src, dst, **kwargs):
+            self.assertFalse(dst.exists())
+            dst.write_bytes(previous)
+            return copy(src, dst, **kwargs)
+
+        with patch.object(self.target, "_copy_file", side_effect=interleave):
+            with self.assertRaisesRegex(RuntimeError, "未覆盖原文件.*部分数据可能已写入.*数据库快照"):
+                self.target.restore(self.zip)
+        self.assertEqual(destination.read_bytes(), previous)
+        snapshot, = self.target_db.parent.glob("workbuddy.db.bak.*")
+        self.assertEqual(sql(snapshot, "SELECT id FROM sessions"), [("local",)])
+
+    def test_link_unsupported_stops_without_falling_back_to_replace(self):
+        self.backup_selected()
+        create_db(self.target_db, [("local", "old", "valid", "local")])
+        destination = self.directory / "target/sessions/keep.json"
+        with patch.object(app.os, "link", side_effect=OSError("synthetic unsupported hardlink")):
+            with self.assertRaisesRegex(RuntimeError, "未尝试覆盖.*数据库快照"):
+                self.target.restore(self.zip)
+        self.assertFalse(destination.exists())
+        snapshot, = self.target_db.parent.glob("workbuddy.db.bak.*")
+        self.assertEqual(sql(snapshot, "SELECT id FROM sessions"), [("local",)])
 
     def test_empty_legacy_workspace_root_does_not_change_message_text(self):
         body = self.directory / "source/sessions/keep.json"
@@ -202,6 +338,7 @@ class BackupRestoreTests(unittest.TestCase):
                     manifest["source_workspaces_root"] = ""
                     data = json.dumps(manifest).encode()
                 legacy.writestr(name, data)
+        create_db(self.target_db, [])
         self.target.restore(legacy_zip)
         restored = json.loads((self.directory / "target/sessions/keep.json").read_text(encoding="utf-8"))
         self.assertEqual(restored["message"], path)
